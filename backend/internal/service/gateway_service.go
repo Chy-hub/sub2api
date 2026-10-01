@@ -662,6 +662,11 @@ type AccountSelectionResult struct {
 	// EffectiveGroup 与 SelectionCtx 携带 ClaudeCodeOnly 降级切换后实际生效的分组与选号上下文。
 	EffectiveGroup *Group
 	SelectionCtx   context.Context
+
+	// Default API-key scheduling reserves RPM before forwarding, including failures.
+	defaultRPMManaged bool
+	rpmSticky         bool
+	rpmReservation    *openAIAccountRPMReservation
 }
 
 // ProfitGateActive 报告本次选号是否处于利润门之下。
