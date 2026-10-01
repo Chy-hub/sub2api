@@ -104,3 +104,9 @@ export const buildAccountUsageRefreshKey = (account: Pick<Account, 'id' | 'platf
     ])
   ])
 }
+
+export const buildUserInfoQuotaRefreshKey = (account: Pick<Account, 'extra'>): string => {
+  return serializeSnapshotRefreshValue(Object.fromEntries(
+    Object.entries(account.extra ?? {}).filter(([key]) => key.startsWith('upstream_userinfo_'))
+  ))
+}
