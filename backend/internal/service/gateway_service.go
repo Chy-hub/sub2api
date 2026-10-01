@@ -663,10 +663,7 @@ type AccountSelectionResult struct {
 	EffectiveGroup *Group
 	SelectionCtx   context.Context
 
-	// Default API-key scheduling reserves RPM before forwarding, including failures.
-	defaultRPMManaged bool
-	rpmSticky         bool
-	rpmReservation    *openAIAccountRPMReservation
+	ustcAdmission *ustcAdmission
 }
 
 // ProfitGateActive 报告本次选号是否处于利润门之下。
