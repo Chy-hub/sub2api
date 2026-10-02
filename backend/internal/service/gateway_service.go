@@ -664,6 +664,7 @@ type AccountSelectionResult struct {
 	SelectionCtx   context.Context
 
 	ustcAdmission *ustcAdmission
+	ustcRetryAt   time.Time
 }
 
 // ProfitGateActive 报告本次选号是否处于利润门之下。

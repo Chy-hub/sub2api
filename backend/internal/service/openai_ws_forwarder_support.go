@@ -472,6 +472,20 @@ func (s *OpenAIGatewayService) selectAccountByPreviousResponseIDForCapability(
 	if s == nil {
 		return nil, nil
 	}
+	if selection, handled, err := s.selectUSTCPreviousResponse(
+		ctx,
+		groupID,
+		previousResponseID,
+		"",
+		requestedModel,
+		excludedIDs,
+		requireCompact,
+		requiredCapability,
+		"",
+		OpenAIUpstreamTransportAny,
+	); handled {
+		return selection, err
+	}
 	accountID, account, responseID, store := s.resolveAccountByPreviousResponseIDForCapability(ctx, groupID, previousResponseID, requestedModel, excludedIDs, requiredCapability, requireCompact)
 	if accountID <= 0 || account == nil || store == nil {
 		return nil, nil
@@ -535,6 +549,63 @@ func openAICompositePoolHTTPResponsesOwner(ctx context.Context, account *Account
 		account.Type == AccountTypeAPIKey && account.IsOpenAICompatible()
 }
 
+func (s *OpenAIGatewayService) loadResponseBindingAccount(ctx context.Context, accountID int64) (*Account, error) {
+	if s.schedulerSnapshot != nil {
+		return s.schedulerSnapshot.GetAccount(ctx, accountID)
+	}
+	if s.accountRepo != nil {
+		return s.accountRepo.GetByID(ctx, accountID)
+	}
+	return nil, nil
+}
+
+func (s *OpenAIGatewayService) resolveUSTCResponseBindingForScheduler(
+	ctx context.Context,
+	groupID *int64,
+	previousResponseID string,
+	requestedModel string,
+	requiredCapability OpenAIEndpointCapability,
+	requireCompact bool,
+	accountID int64,
+	account *Account,
+	store OpenAIWSStateStore,
+) (int64, *Account, string, OpenAIWSStateStore) {
+	responseID := strings.TrimSpace(previousResponseID)
+	if account == nil || accountID <= 0 || store == nil || responseID == "" {
+		return 0, nil, "", nil
+	}
+	if previousResponseOwnerPermanentlyUnusable(ctx, account) {
+		_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+		return 0, nil, "", nil
+	}
+	if !s.openAIAccountMatchesSchedulingGroup(account, groupID) {
+		return 0, nil, "", nil
+	}
+	if s.openAIGroupRequiresPrivacySet(ctx, groupID) && !account.IsPrivacySet() {
+		return 0, nil, "", nil
+	}
+	if !parentHealthyForShadow(account, s.parentAccountLookup(ctx)) {
+		_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+		return 0, nil, "", nil
+	}
+	if requestedModel != "" && !account.IsModelSupported(requestedModel) {
+		return 0, nil, "", nil
+	}
+	if !account.SupportsOpenAIEndpointCapability(requiredCapability) {
+		return 0, nil, "", nil
+	}
+	if requireCompact && openAICompactSupportTier(account) == 0 {
+		_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+		return 0, nil, "", nil
+	}
+	// This is a sticky-ID hint only. Return the physical Key even while its
+	// observed quota or admission capacity is temporarily unavailable; the
+	// subsequent USTC selection owns bounded waiting and the typed capacity error.
+	// In particular, do not call getSchedulableAccount or synchronously refresh
+	// quota here, since either can hide a cooling account from the binding.
+	return accountID, account, responseID, store
+}
+
 func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	ctx context.Context,
 	groupID *int64,
@@ -569,24 +640,34 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	// composite 账号池要求续链必须命中归属账号（handler 池守卫），删除绑定即永久断链：
 	// 池上下文中只在归属账号永久不可用时删除（previousResponseOwnerPermanentlyUnusable），
 	// 限流、过载、临时不可调度、运行时熔断、调度阈值门等瞬态与配额暂停、利润否决同语义，
-	// 只跳过本次复用、保留绑定。非池请求保持原语义：瞬态即删除，会话改锚到新账号。
+	// 只跳过本次复用、保留绑定。
 	keepOnTransient := openAICompositePoolActive(ctx)
 	dropTransient := func() {
 		if !keepOnTransient {
 			_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
 		}
 	}
-	account, err := s.getSchedulableAccount(ctx, accountID)
+	account, err := s.loadResponseBindingAccount(ctx, accountID)
 	if errors.Is(err, ErrAccountNotFound) {
 		_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
 		return 0, nil, "", nil
 	}
 	if err != nil || account == nil {
-		dropTransient()
+		if err == nil {
+			dropTransient()
+		}
 		return 0, nil, "", nil
 	}
 	if s.cfg.SimpleModeGroupIsolationEnabled() && !account.matchesSchedulingGroup(groupID) {
 		_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+		return 0, nil, "", nil
+	}
+	if isDefaultUSTCAccount(account) {
+		return s.resolveUSTCResponseBindingForScheduler(ctx, groupID, responseID, requestedModel, requiredCapability, requireCompact, accountID, account, store)
+	}
+	account = s.filterSchedulableOpenAIAccount(ctx, account)
+	if account == nil {
+		dropTransient()
 		return 0, nil, "", nil
 	}
 	// OAuth/SetupToken continuation state lives on the WSv2 session and cannot
