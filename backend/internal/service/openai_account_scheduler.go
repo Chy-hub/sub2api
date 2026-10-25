@@ -408,7 +408,7 @@ func (s *defaultOpenAIAccountScheduler) attemptPreviousResponseLayer(
 		return nil, true, err
 	}
 	if selection != nil && selection.Account != nil {
-		compatible, _ := s.isAccountRequestCompatibleReason(withOpenAIImageSizeStickyAccount(ctx, selection.Account.ID), selection.Account, req, true)
+		compatible, _ := s.isAccountRequestCompatibleReason(withOpenAIImageSizeStickyAccount(ctx, selection.Account.ID), selection.Account, req)
 		hasGroupMetadata := len(selection.Account.GroupIDs) > 0 || len(selection.Account.AccountGroups) > 0
 		groupCompatible := !hasGroupMetadata || selection.Account.matchesSchedulingGroup(req.GroupID)
 		if hasGroupMetadata && s.service != nil {
