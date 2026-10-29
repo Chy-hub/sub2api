@@ -116,6 +116,7 @@ describe('UserPlatformQuotaModal', () => {
     expect(rows.map(row => row.find('td').text())).toEqual([
       'anthropic', 'openai', 'gemini', 'antigravity', 'grok',
       'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama_cloud',
+      'qoder_cn', 'qoder_global', 'workbuddy_cn', 'workbuddy_global',
     ])
     for (const row of rows) {
       const inputs = row.findAll('input[type=number]')

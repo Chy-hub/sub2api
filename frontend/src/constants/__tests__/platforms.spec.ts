@@ -28,7 +28,11 @@ const concretePlatforms = [
   'typesafe',
   'command_code',
   'cline',
-  'ollama_cloud'
+  'ollama_cloud',
+  'qoder_cn',
+  'qoder_global',
+  'workbuddy_cn',
+  'workbuddy_global'
 ]
 
 describe('platform option catalogs', () => {
@@ -61,11 +65,13 @@ describe('platform catalog with a newly registered platform', () => {
     expect(listPlatformIds()).toEqual(concretePlatforms)
     expect(compositePrecedencePlatformIds()).toEqual([
       'anthropic', 'gemini', 'openai', 'antigravity', 'grok',
-      'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama_cloud'
+      'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama_cloud',
+      'qoder_cn', 'qoder_global', 'workbuddy_cn', 'workbuddy_global'
     ])
     expect(CONCRETE_PLATFORM_OPTIONS.map((option) => option.label)).toEqual([
       'Anthropic', 'OpenAI', 'Gemini', 'Antigravity', 'Grok',
-      'Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax', 'OpenCode', 'TypeSafe / Jev', 'Command Code', 'Cline', 'Ollama Cloud'
+      'Kimi', 'Zhipu GLM', 'DeepSeek', 'MiniMax', 'OpenCode', 'TypeSafe / Jev', 'Command Code', 'Cline', 'Ollama Cloud',
+      'Qoder CN', 'Qoder Global', 'WorkBuddy CN', 'WorkBuddy Global'
     ])
     expect(platformLabel('zhipu')).toBe('Zhipu GLM')
     expect(platformLabel('composite')).toBe('Composite')
