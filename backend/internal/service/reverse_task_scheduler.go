@@ -102,6 +102,9 @@ func (g *ReverseGateway) runScheduledTask(ctx context.Context, account *Account,
 	if !enabled || !reverseTaskDue(account.Extra, spec, now) {
 		return nil
 	}
+	if spec.Kind == "growth" && reverseTaskRateLimitedUntil(account.Extra).After(time.Now()) {
+		return nil
+	}
 	schedule, _ := account.Extra[ReverseTaskScheduleExtraKey].(map[string]any)
 	updated := make(map[string]any, len(schedule)+1)
 	for key, value := range schedule {

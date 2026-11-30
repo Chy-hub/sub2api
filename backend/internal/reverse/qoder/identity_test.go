@@ -474,20 +474,25 @@ func TestQuotaSendsOutboundUserAgent(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/plan"):
 			_, _ = io.WriteString(w, `{"plan_tier_name":"pro"}`)
 		default:
-			_, _ = io.WriteString(w, `{"userQuota":{"used":1,"total":100}}`)
+			_, _ = io.WriteString(w, `{"qoderUsage":{"userQuota":{"used":1,"total":100}}}`)
 		}
 	}))
 	defer quotaServer.Close()
 
 	original := endpointsGlobal
 	t.Cleanup(func() { endpointsGlobal = original })
+	endpointsGlobal.sashBase = quotaServer.URL
 	endpointsGlobal.quota = quotaServer.URL + "/quota"
 	endpointsGlobal.plan = quotaServer.URL + "/plan"
 
 	provider := New().(*Provider)
 	account := newTestAccount(400, nil, map[string]any{"user_agent": "Qoder/9.9.9"})
-	if _, err := provider.Quota(context.Background(), account); err != nil {
+	quota, err := provider.Quota(context.Background(), account)
+	if err != nil {
 		t.Fatalf("Quota: %v", err)
+	}
+	if quota.Summary[0].Key != "user_quota_remaining" || quota.Summary[0].Value != 99 {
+		t.Fatalf("unexpected quota: %+v", quota)
 	}
 	// 额度查询固定打两条：quota 本体与套餐名。两条都必须带覆盖值，
 	// 只断言「至少一条」会漏掉其中一条丢失 UA 的回归。
@@ -499,7 +504,7 @@ func TestQuotaSendsOutboundUserAgent(t *testing.T) {
 			t.Fatalf("%s user-agent = %q", request.path, request.userAgent)
 		}
 	}
-	if !strings.HasSuffix(seen[0].path, "/quota") || !strings.HasSuffix(seen[1].path, "/plan") {
+	if seen[0].path != sashUsagePath || seen[1].path != "/plan" {
 		t.Fatalf("unexpected quota request order: %#v", seen)
 	}
 }

@@ -137,13 +137,28 @@ type ReverseTaskRequest struct {
 }
 
 type ReverseTaskOutcome struct {
-	StartedAt  string                   `json:"started_at"`
-	FinishedAt string                   `json:"finished_at"`
-	Success    bool                     `json:"success"`
-	Action     string                   `json:"action"`
-	Kind       string                   `json:"kind,omitempty"`
-	Results    []reverse.AutoTaskResult `json:"results"`
-	Message    string                   `json:"message,omitempty"`
+	StartedAt        string                   `json:"started_at"`
+	FinishedAt       string                   `json:"finished_at"`
+	Success          bool                     `json:"success"`
+	Action           string                   `json:"action"`
+	Kind             string                   `json:"kind,omitempty"`
+	Results          []reverse.AutoTaskResult `json:"results"`
+	Message          string                   `json:"message,omitempty"`
+	RateLimitedUntil string                   `json:"rate_limited_until,omitempty"`
+}
+
+func reverseTaskRateLimitedUntil(extra map[string]any) time.Time {
+	var raw string
+	switch last := extra[ReverseTasksExtraKey].(type) {
+	case *ReverseTaskOutcome:
+		if last != nil {
+			raw = last.RateLimitedUntil
+		}
+	case map[string]any:
+		raw, _ = last["rate_limited_until"].(string)
+	}
+	until, _ := time.Parse(time.RFC3339Nano, raw)
+	return until
 }
 
 func (g *ReverseGateway) RunTask(ctx context.Context, account *Account, request ReverseTaskRequest) (*ReverseTaskOutcome, error) {
@@ -152,6 +167,14 @@ func (g *ReverseGateway) RunTask(ctx context.Context, account *Account, request 
 		return nil, err
 	}
 	defer unlock()
+	// The caller may have loaded its account before the last task recorded
+	// a cooldown. Read the latest state under the shared operation lock.
+	if g.accountRepo != nil && IsReverseProvider(account.Platform, "workbuddy") {
+		account, err = g.accountRepo.GetByID(ctx, account.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return g.runTask(ctx, account, request)
 }
 
@@ -164,7 +187,18 @@ func (g *ReverseGateway) runTask(ctx context.Context, account *Account, request 
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	result := &ReverseTaskOutcome{StartedAt: time.Now().UTC().Format(time.RFC3339), Success: true, Action: request.Action, Kind: request.Kind}
+	now := time.Now()
+	result := &ReverseTaskOutcome{StartedAt: now.UTC().Format(time.RFC3339), Success: true, Action: request.Action, Kind: request.Kind}
+	if until := reverseTaskRateLimitedUntil(account.Extra); until.After(now) {
+		result.RateLimitedUntil = until.UTC().Format(time.RFC3339Nano)
+		if request.Action == "all" || (request.Action == "scheduled" && request.Kind == "growth") {
+			result.FinishedAt = result.StartedAt
+			result.Success = false
+			waitMinutes := (until.Sub(now) + time.Minute - 1) / time.Minute
+			result.Message = fmt.Sprintf("上游限流，请在 %d 分钟后重试", waitMinutes)
+			return result, nil
+		}
+	}
 	switch request.Action {
 	case "all":
 		result.Results = p.RunAllTasks(callCtx, acc)
@@ -203,10 +237,16 @@ func (g *ReverseGateway) runTask(ctx context.Context, account *Account, request 
 	default:
 		return nil, fmt.Errorf("unsupported task action")
 	}
+	var retryAfter time.Duration
 	for _, item := range result.Results {
+		retryAfter = max(retryAfter, item.RetryAfter)
 		if item.Status == "error" || item.Status == "failed" || item.Status == "pending" {
 			result.Success = false
 		}
+	}
+	if retryAfter > 0 {
+		result.Success = false
+		result.RateLimitedUntil = time.Now().Add(retryAfter).UTC().Format(time.RFC3339Nano)
 	}
 	if callCtx.Err() != nil {
 		err = callCtx.Err()

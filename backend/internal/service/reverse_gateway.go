@@ -248,10 +248,14 @@ func reverseErrorResponse(upstreamErr *reverse.UpstreamError) *http.Response {
 	if status < 400 {
 		status = http.StatusBadGateway
 	}
+	errorType := "upstream_error"
+	if upstreamErr.Kind == string(reverse.FailureKindHardCredit) {
+		errorType = upstreamErr.Kind
+	}
 	payload := map[string]any{
 		"error": map[string]any{
 			"message": upstreamErr.Message,
-			"type":    "upstream_error",
+			"type":    errorType,
 			"code":    upstreamErr.Code,
 		},
 	}

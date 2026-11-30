@@ -23,6 +23,8 @@ type Quota struct {
 	ExpiresAt                     int64
 }
 
+const sashUsagePath = "/sash/api/v2/me/usage"
+
 func (p *Provider) Quota(ctx context.Context, acc *reverse.Account) (*reverse.QuotaFetchResponse, error) {
 	br, err := p.bridgeFor(ctx, acc)
 	if err != nil {
@@ -30,15 +32,44 @@ func (p *Provider) Quota(ctx context.Context, acc *reverse.Account) (*reverse.Qu
 	}
 	token := br.session.Identity.SecurityOauthToken
 	ep := endpointsFor(br.region)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep.quota, nil)
+	client := reverse.HTTPClient(acc.ProxyURL)
+	userAgent := outboundUserAgent(acc)
+
+	// Leave time for the legacy endpoint when the newer one is unavailable.
+	sashCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	raw, sashErr := fetchQuotaJSON(sashCtx, client, ep.sashBase+sashUsagePath, token, userAgent)
+	cancel()
+	var quota Quota
+	if usage, ok := raw["qoderUsage"].(map[string]any); sashErr == nil && ok {
+		quota = readQuota(usage)
+		quota.IsQuotaExceeded = quota.IsQuotaExceeded || raw["isQuotaExceeded"] == true
+		if quota.ExpiresAt == 0 {
+			quota.ExpiresAt = parseQuotaExpiresAt(raw["expiresAt"])
+		}
+	}
+	if quota.UserQuota == nil && quota.AddonQuota == nil && quota.Shared == nil {
+		// Organization-managed accounts can return only enterpriseUsage.
+		legacy, err := fetchQuotaJSON(ctx, client, ep.quota, token, userAgent)
+		if err != nil {
+			return nil, err
+		}
+		quota = readQuota(legacy)
+	}
+	quota.Plan = fetchPlanName(ctx, client, ep.plan, token, userAgent)
+	result := BuildQuotaResponse(&quota)
+	return &result, nil
+}
+
+func fetchQuotaJSON(ctx context.Context, client *http.Client, endpoint, token, userAgent string) (map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	// 与 cosy 签名接口共用同一份 UA：同一个账号在额度接口上报另一个客户端，
 	// 与对话接口的画像就对不上了。
-	req.Header.Set("user-agent", outboundUserAgent(acc))
-	resp, err := reverse.HTTPClient(acc.ProxyURL).Do(req)
+	setUserAgent(req, userAgent)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -47,17 +78,22 @@ func (p *Provider) Quota(ctx context.Context, acc *reverse.Account) (*reverse.Qu
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, upstreamError(resp.StatusCode, resp.Header, body, token)
 	}
-	raw, err := decodeJSONResponse(body)
-	if err != nil {
-		return nil, err
-	}
-	quota := &Quota{Plan: fetchPlanName(ctx, reverse.HTTPClient(acc.ProxyURL), ep.plan, token, outboundUserAgent(acc)), UserQuota: extractQuotaBucket(raw, "userQuota"), AddonQuota: extractQuotaBucket(raw, "addOnQuota"), Shared: extractSharedPackage(raw), IsQuotaExceeded: raw["isQuotaExceeded"] == true, ExpiresAt: parseQuotaExpiresAt(raw["expiresAt"])}
-	result := BuildQuotaResponse(quota)
-	return &result, nil
+	return decodeJSONResponse(body)
 }
+
+func readQuota(raw map[string]any) Quota {
+	return Quota{
+		UserQuota:       extractQuotaBucket(raw, "userQuota"),
+		AddonQuota:      extractQuotaBucket(raw, "addOnQuota"),
+		Shared:          extractSharedPackage(raw),
+		IsQuotaExceeded: raw["isQuotaExceeded"] == true,
+		ExpiresAt:       parseQuotaExpiresAt(raw["expiresAt"]),
+	}
+}
+
 func extractQuotaBucket(data map[string]any, key string) *QuotaBucket {
 	obj, okObj := data[key].(map[string]any)
 	if !okObj {
@@ -84,21 +120,29 @@ func extractSharedPackage(data map[string]any) *QuotaBucket {
 	return bucketFromObject(obj)
 }
 
-// bucketFromObject 把一个额度桶对象读成 QuotaBucket；空对象视为「没有这份额度」。
+// bucketFromObject 把一个额度桶对象读成 QuotaBucket，保留上游明确返回的零值。
 //
 // 总额接受 total 与 cap 两种拼写：组织共享资源包用 cap，其余桶用 total。
 func bucketFromObject(obj map[string]any) *QuotaBucket {
-	if len(obj) == 0 {
+	total, hasTotal := quotaNumber(obj["total"])
+	if !hasTotal {
+		total, hasTotal = quotaNumber(obj["cap"])
+	}
+	used, hasUsed := quotaNumber(obj["used"])
+	remaining, hasRemaining := quotaNumber(obj["remaining"])
+	if !hasTotal && !hasUsed && !hasRemaining {
 		return nil
 	}
-	total := toFloat(obj, "total")
-	if _, hasTotal := obj["total"]; !hasTotal {
-		total = toFloat(obj, "cap")
+	if hasTotal && hasUsed && !hasRemaining {
+		remaining = max(0, total-used)
+	}
+	if hasTotal && hasRemaining && !hasUsed {
+		used = max(0, total-remaining)
 	}
 	bucket := &QuotaBucket{
-		Used:      toFloat(obj, "used"),
+		Used:      used,
 		Total:     total,
-		Remaining: toFloat(obj, "remaining"),
+		Remaining: remaining,
 	}
 	if reset, okReset := obj["resetTime"].(string); okReset {
 		bucket.ResetTime = reset
@@ -264,20 +308,19 @@ func parseQuotaExpiresAt(value any) int64 {
 	return 0
 }
 
-// toFloat 把 JSON 里的数值字段读成 float64（兼容多种数字形态）。
-func toFloat(m map[string]any, key string) float64 {
-	switch value := m[key].(type) {
+func quotaNumber(value any) (float64, bool) {
+	switch value := value.(type) {
 	case float64:
-		return value
+		return value, true
 	case int:
-		return float64(value)
+		return float64(value), true
 	case int64:
-		return float64(value)
+		return float64(value), true
 	case json.Number:
-		parsed, _ := value.Float64()
-		return parsed
+		parsed, err := value.Float64()
+		return parsed, err == nil
 	}
-	return 0
+	return 0, false
 }
 
 // 签到状态取值。

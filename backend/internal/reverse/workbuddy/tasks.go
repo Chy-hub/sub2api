@@ -1442,7 +1442,16 @@ func (v *taskAdapter) PrepareTasks(ctx context.Context, cred *reverse.Account) i
 	if err != nil {
 		return 0
 	}
-	return acceptPendingTasks(ctx, v.client(ctx), native)
+	accepted, _ := acceptPendingTasks(ctx, v.client(ctx), native)
+	return accepted
+}
+
+func taskRateLimitWait(err error) time.Duration {
+	var upstream *reverse.UpstreamError
+	if errors.As(err, &upstream) && upstream.Kind == string(reverse.FailureKindSoftRate) && upstream.Code != modelRateLimitCode {
+		return max(upstream.RetryAfter, 10*time.Minute)
+	}
+	return 0
 }
 
 func (v *taskAdapter) RunAllTasks(ctx context.Context, cred *reverse.Account) []reverse.AutoTaskResult {
@@ -1455,20 +1464,49 @@ func (v *taskAdapter) RunAllTasks(ctx context.Context, cred *reverse.Account) []
 	}
 	client := v.client(ctx)
 	results := make([]reverse.AutoTaskResult, 0, len(autoActions)+1)
-	if accepted := acceptPendingTasks(ctx, client, native); accepted > 0 {
-		results = append(results, reverse.AutoTaskResult{
-			Code: "(批量报名)", Status: "done",
-			Message: fmt.Sprintf("报名 %d 个任务", accepted),
-		})
+	stopForRateLimit := func(result reverse.AutoTaskResult, err error, remaining []taskAction) bool {
+		wait := taskRateLimitWait(err)
+		if wait == 0 {
+			return false
+		}
+		if result.Status == "" {
+			result.Status = "error"
+		}
+		if result.Message != "" {
+			result.Message += " · "
+		}
+		result.Message += err.Error()
+		result.RetryAfter = wait
+		results = append(results, result)
+		for _, action := range remaining {
+			results = append(results, reverse.AutoTaskResult{Code: action.Code, Status: "skipped", Message: "上游限流，已跳过"})
+		}
+		return true
+	}
+	accepted, errAccept := acceptPendingTasks(ctx, client, native)
+	registration := reverse.AutoTaskResult{Code: "(批量报名)"}
+	if accepted > 0 {
+		registration.Status = "done"
+		registration.Message = fmt.Sprintf("报名 %d 个任务", accepted)
+	}
+	if stopForRateLimit(registration, errAccept, autoActions) {
+		return results
+	}
+	if accepted > 0 {
+		results = append(results, registration)
 		reverse.SleepContext(ctx, 1050*time.Millisecond)
 	}
-	for _, action := range autoActions {
+	for index, action := range autoActions {
+		result := reverse.AutoTaskResult{Code: action.Code}
 		if err := ctx.Err(); err != nil {
 			results = append(results, reverse.AutoTaskResult{Code: action.Code, Status: "error", Message: err.Error()})
 			break
 		}
 		task, errTask := findGrowthTask(ctx, client, native, action.Code)
 		if errTask != nil {
+			if stopForRateLimit(result, errTask, autoActions[index+1:]) {
+				return results
+			}
 			results = append(results, reverse.AutoTaskResult{Code: action.Code, Status: "error", Message: errTask.Error()})
 			continue
 		}
@@ -1488,7 +1526,11 @@ func (v *taskAdapter) RunAllTasks(ctx context.Context, cred *reverse.Account) []
 			continue
 		}
 		message, credit, energy, errRun := runGrowthTask(ctx, client, native, action.Code)
-		result := reverse.AutoTaskResult{Code: action.Code, Credit: credit, Energy: energy}
+		result.Credit = credit
+		result.Energy = energy
+		if stopForRateLimit(result, errRun, autoActions[index+1:]) {
+			return results
+		}
 		if errors.Is(errRun, errGrowthPending) {
 			result.Status = "pending"
 			result.Message = message
@@ -1499,7 +1541,11 @@ func (v *taskAdapter) RunAllTasks(ctx context.Context, cred *reverse.Account) []
 			result.Status = "done"
 			result.Message = message
 		}
-		if latest, errLatest := findGrowthTask(ctx, client, native, action.Code); errLatest == nil && latest != nil {
+		latest, errLatest := findGrowthTask(ctx, client, native, action.Code)
+		if stopForRateLimit(result, errLatest, autoActions[index+1:]) {
+			return results
+		}
+		if errLatest == nil && latest != nil {
 			result.Progress = fmt.Sprintf("%d/%d", latest.Current, latest.Target)
 		}
 		results = append(results, result)
@@ -1541,7 +1587,11 @@ func runGrowthTask(ctx context.Context, client *Client, credential *Credential, 
 	if errRun != nil {
 		return "", 0, 0, errRun
 	}
-	if waitGrowthClaimable(ctx, client, credential, code) {
+	claimable, errWait := waitGrowthClaimable(ctx, client, credential, code)
+	if errWait != nil {
+		return message, 0, 0, errWait
+	}
+	if claimable {
 		credit, energy, errClaim := claimGrowthReward(ctx, client, credential, code)
 		if errClaim != nil {
 			return "", 0, 0, fmt.Errorf("%s；但领奖失败：%w", message, errClaim)
@@ -1576,7 +1626,7 @@ func runGrowthTask(ctx context.Context, client *Client, credential *Credential, 
 // giving up there throws away the work and the reward. Only exhausting the
 // attempts counts as failure, and an already-claimed task is terminal (there is
 // nothing left to claim).
-func waitGrowthClaimable(ctx context.Context, client *Client, credential *Credential, code string) bool {
+func waitGrowthClaimable(ctx context.Context, client *Client, credential *Credential, code string) (bool, error) {
 	mp := IsMPTaskCode(code)
 	attempts := 4
 	if mp {
@@ -1584,22 +1634,25 @@ func waitGrowthClaimable(ctx context.Context, client *Client, credential *Creden
 	}
 	for attempt := 1; attempt <= attempts; attempt++ {
 		task, errTask := findGrowthTask(ctx, client, credential, code)
+		if taskRateLimitWait(errTask) > 0 {
+			return false, errTask
+		}
 		if errTask == nil {
 			if task != nil && task.Claimed {
-				return false
+				return false, nil
 			}
 			if task != nil && (task.Claimable() || task.Done()) {
-				return true
+				return true, nil
 			}
 		}
 		if attempt == attempts {
 			break
 		}
 		if !reverse.SleepContext(ctx, 3*time.Second) {
-			return false
+			return false, ctx.Err()
 		}
 	}
-	return false
+	return false, nil
 }
 
 func findGrowthTask(ctx context.Context, client *Client, credential *Credential, code string) (*Task, error) {
@@ -1643,10 +1696,10 @@ func claimGrowthReward(ctx context.Context, client *Client, credential *Credenti
 	return credit, energy, nil
 }
 
-func acceptPendingTasks(ctx context.Context, client *Client, credential *Credential) int {
+func acceptPendingTasks(ctx context.Context, client *Client, credential *Credential) (int, error) {
 	tasksList, errTasks := client.ListTasks(ctx, credential)
 	if errTasks != nil {
-		return 0
+		return 0, errTasks
 	}
 	var codes []string
 	for _, task := range tasksList {
@@ -1663,7 +1716,7 @@ func acceptPendingTasks(ctx context.Context, client *Client, credential *Credent
 		codes = append(codes, task.Code)
 	}
 	if len(codes) == 0 {
-		return 0
+		return 0, nil
 	}
 	accepted := 0
 	for start := 0; start < len(codes); start += 20 {
@@ -1673,10 +1726,12 @@ func acceptPendingTasks(ctx context.Context, client *Client, credential *Credent
 		}
 		if errAccept := client.AcceptTasks(ctx, credential, codes[start:end]); errAccept == nil {
 			accepted += end - start
+		} else if taskRateLimitWait(errAccept) > 0 {
+			return accepted, errAccept
 		}
 		reverse.SleepContext(ctx, 1050*time.Millisecond)
 	}
-	return accepted
+	return accepted, nil
 }
 
 // ---- 开学季状态 ----

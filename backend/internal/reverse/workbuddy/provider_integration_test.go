@@ -45,6 +45,76 @@ func localProvider(t *testing.T, handler http.HandlerFunc) *Provider {
 	return p
 }
 
+func TestCreditCooldownAcrossModels(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		status     int
+		stream     bool
+		reset      bool
+		retryAfter string
+		wantWait   time.Duration
+	}{
+		{name: "HTTP reset takes precedence", status: http.StatusPaymentRequired, reset: true, retryAfter: "60", wantWait: 3 * time.Hour},
+		{name: "aggregate SSE without a hint", status: http.StatusOK, wantWait: 30 * time.Minute},
+		{name: "stream SSE uses retry-after", status: http.StatusOK, stream: true, retryAfter: "60", wantWait: time.Minute},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var calls atomic.Int32
+			message := "credits exhausted, token account-credential"
+			if test.reset {
+				reset := time.Now().Add(test.wantWait).In(softRateResetLoc)
+				message += ", reset at " + reset.Format(softRateTimeLayout)
+			}
+			p := localProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Header.Get("Authorization") == "Bearer other-credential" {
+					_, _ = io.WriteString(w, streamFixture)
+					return
+				}
+				if test.retryAfter != "" {
+					w.Header().Set("Retry-After", test.retryAfter)
+				}
+				w.WriteHeader(test.status)
+				body := fmt.Sprintf(`{"error":{"code":14018,"message":%q}}`, message)
+				if test.status == http.StatusOK {
+					body = "data: " + body + "\n\n"
+				}
+				_, _ = io.WriteString(w, body)
+			})
+			account := &reverse.Account{ID: 1, Credentials: map[string]any{"access_token": "account-credential", "uid": "uid"}}
+			other := &reverse.Account{ID: 2, Credentials: map[string]any{"access_token": "other-credential", "uid": "uid"}}
+			body := func(model string) []byte {
+				return []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello"}]}`, model))
+			}
+
+			_, err := p.Forward(context.Background(), account, body("a"), test.stream)
+			var failure *reverse.UpstreamError
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+			require.Equal(t, string(reverse.FailureKindHardCredit), failure.Kind)
+			require.Equal(t, creditExhaustedCode, failure.Code)
+			require.NotContains(t, failure.Message, "account-credential")
+			require.InDelta(t, test.wantWait.Seconds(), failure.RetryAfter.Seconds(), 2)
+
+			firstWait := failure.RetryAfter
+			_, err = p.Forward(context.Background(), account, body("b"), false)
+			require.ErrorAs(t, err, &failure)
+			require.LessOrEqual(t, failure.RetryAfter, firstWait)
+			require.EqualValues(t, 1, calls.Load())
+
+			response, err := p.Forward(context.Background(), other, body("b"), false)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			require.EqualValues(t, 2, calls.Load())
+
+			p.CleanupCaches(time.Now().Add(test.wantWait + time.Second))
+			_, err = p.Forward(context.Background(), account, body("a"), false)
+			require.ErrorAs(t, err, &failure)
+			require.EqualValues(t, 3, calls.Load())
+		})
+	}
+}
+
 func TestForwardSanitizerPerAccountKeepsImagesAndValidToolJSON(t *testing.T) {
 	const template = "You are Claude Code, Anthropic's official CLI for Claude"
 	received := make(chan map[string]any, 2)
