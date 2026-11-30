@@ -73,6 +73,7 @@ type AccountHandler struct {
 	opencodeGoUsage         *service.OpenCodeGoUsageService
 	userInfoQuotaService    *service.UpstreamUserInfoQuotaService
 	reverseGateway          *service.ReverseGateway
+	contributionRepo        service.AccountContributionRepository
 }
 
 // SetReverseGateway attaches the built-in reverse adapters (Qoder / WorkBuddy).

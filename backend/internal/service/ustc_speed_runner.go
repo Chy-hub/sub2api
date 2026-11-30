@@ -79,6 +79,7 @@ func (s *USTCSpeedService) schedulerLoop() {
 			if turn%6 == 1 {
 				s.refreshSettings(ctx)
 			}
+			s.releaseExpiredTasks(ctx)
 			tasks, err := s.repo.ListTasks(ctx)
 			if err == nil {
 				for i := range tasks {
@@ -114,7 +115,7 @@ func (s *USTCSpeedService) startTask(ctx context.Context, task USTCSpeedTask, fo
 		secondsPerModel += int(ustcSpeedCapacityWait / time.Second)
 	}
 	ttl := time.Duration(len(task.Models)*secondsPerModel+60) * time.Second
-	claimed, err := s.repo.ClaimTask(ctx, task.ID, owner, ttl, force, task.Revision)
+	claimed, err := s.repo.ClaimTask(ctx, task.ID, owner, USTCSpeedTaskLease, force, task.Revision)
 	if err != nil {
 		return "", err
 	}
@@ -128,6 +129,7 @@ func (s *USTCSpeedService) startTask(ctx context.Context, task USTCSpeedTask, fo
 		return "", ErrUSTCSpeedBusy
 	}
 	jobCtx, cancel := context.WithTimeout(s.ctx, ttl-5*time.Second)
+	task.LeaseOwner = owner
 	progress := newUSTCSpeedProgress(owner)
 	jobCtx = context.WithValue(jobCtx, ustcSpeedProgressKey{}, progress)
 	s.jobs[task.ID] = cancel
@@ -164,10 +166,11 @@ func (s *USTCSpeedService) speedTaskCurrent(ctx context.Context, task USTCSpeedT
 	if err != nil || current == nil {
 		return false
 	}
-	if current.Revision == task.Revision {
-		return true
+	if current.LeaseOwner == "" || current.LeaseOwner != task.LeaseOwner ||
+		current.LeaseUntil == nil || !current.LeaseUntil.After(time.Now()) || (task.Enabled && !current.Enabled) {
+		return false
 	}
-	return current.LeaseRevision != nil && *current.LeaseRevision == task.Revision && current.LeaseUntil != nil && current.LeaseUntil.After(time.Now()) && !(task.Enabled && !current.Enabled)
+	return current.LeaseRevision != nil && *current.LeaseRevision == task.Revision
 }
 
 func nextUSTCSpeedTask(task USTCSpeedTask, now time.Time) time.Time {
@@ -306,8 +309,7 @@ func (s *USTCSpeedService) executeTask(ctx context.Context, task USTCSpeedTask, 
 					status, reason := s.runProbe(ctx, task, &account, model, prompt, round, roundStart)
 					complete(status, reason)
 				case <-startDeadline:
-					s.recordSkip(task, &account, model, round, "round_start_skew")
-					complete("skipped", "round_start_skew")
+					complete(s.recordSkip(task, &account, model, round, "round_start_skew"))
 				case <-ctx.Done():
 					complete("cancelled", "cancelled")
 				}
@@ -352,12 +354,15 @@ func (s *USTCSpeedService) executeTask(ctx context.Context, task USTCSpeedTask, 
 	}
 	return "completed", detail
 }
-func (s *USTCSpeedService) recordSkip(task USTCSpeedTask, account *Account, model, round, reason string) {
+func (s *USTCSpeedService) recordSkip(task USTCSpeedTask, account *Account, model, round, reason string) (string, string) {
 	slog.Info("ustc_speed_probe_skip", "task_id", task.ID, "account_id", account.ID, "model", model, "round", round, "reason", reason)
 	now := time.Now()
 	sample := USTCSpeedSample{TaskID: &task.ID, RoundID: round, AccountID: account.ID, AccountName: account.Name, KeyScope: USTCKeyScope(account), Model: account.GetMappedModel(model), Source: "probe", Status: "skipped", Reason: reason, Stream: task.Stream, APIMode: task.APIMode, Profile: "probe:skipped", Reasoning: "unknown", StartedAt: now, FinishedAt: now}
 
-	s.persist(sample)
+	if err := s.persist(sample); err != nil {
+		return "error", "sample_write_failed"
+	}
+	return "skipped", reason
 }
 func speedBackoff(task USTCSpeedTask, runtime *USTCSpeedRuntime, now time.Time) (bool, string) {
 	if runtime == nil {
@@ -420,7 +425,14 @@ func (s *OpenAIGatewayService) speedProbeBlockReason(ctx context.Context, accoun
 	if capacity.State != "ready" && capacity.State != "verify_one" {
 		return "capacity_cooldown"
 	}
-	if !reserved && capacity.Available < 1 && (limits.RPM > 0 || limits.Parallel > 0) {
+	rpm, parallel := limits.RPM, limits.Parallel
+	if capacity.RPMLimit != nil {
+		rpm = *capacity.RPMLimit
+	}
+	if capacity.ParallelLimit != nil {
+		parallel = *capacity.ParallelLimit
+	}
+	if !reserved && capacity.Available < 1 && (rpm > 0 || parallel > 0) {
 		return "capacity_exhausted"
 	}
 	if task.IgnoreTaskConstraints {
@@ -430,10 +442,10 @@ func (s *OpenAIGatewayService) speedProbeBlockReason(ctx context.Context, accoun
 	if reserved {
 		extra = 0
 	}
-	if limits.RPM > 0 && limits.RPM-capacity.Used-capacity.Pending < task.ReserveRPM+extra {
+	if rpm > 0 && rpm-capacity.Used-capacity.Pending < task.ReserveRPM+extra {
 		return "rpm_reserved"
 	}
-	if limits.Parallel > 0 && limits.Parallel-capacity.InFlight < task.ReserveConcurrency+extra {
+	if parallel > 0 && parallel-capacity.InFlight < task.ReserveConcurrency+extra {
 		return "concurrency_reserved"
 	}
 	if task.MaxActiveRequests > 0 && capacity.InFlight+extra > task.MaxActiveRequests {
@@ -470,7 +482,7 @@ func (s *OpenAIGatewayService) speedProbeBlockReason(ctx context.Context, accoun
 		if !waiting {
 			for _, coordinator := range state.coordinators {
 				for _, job := range coordinator.jobs {
-					if !job.done && job.ctx.Err() == nil {
+					if !job.done.Load() && job.ctx.Err() == nil {
 						waiting = true
 						break
 					}
@@ -562,8 +574,7 @@ func (s *USTCSpeedService) runProbe(parent context.Context, task USTCSpeedTask, 
 			return status, reason
 		}
 		if !time.Now().Before(deadline) {
-			s.recordSkip(task, account, model, round, "capacity_wait_timeout")
-			return "skipped", "capacity_wait_timeout"
+			return s.recordSkip(task, account, model, round, "capacity_wait_timeout")
 		}
 		speedProgress(parent).start(round+fmt.Sprintf(":%d", account.ID), account, model, "waiting_capacity")
 		timer := time.NewTimer(min(time.Second, time.Until(deadline)))
@@ -590,14 +601,23 @@ func (s *USTCSpeedService) runProbeAttempt(parent context.Context, task USTCSpee
 				}
 			}
 		}
-		s.recordSkip(task, account, model, round, reason)
-		return "skipped", reason
+		return s.recordSkip(task, account, model, round, reason)
 	}
 	if !s.speedTaskCurrent(parent, task) {
 		return "cancelled", "task_changed"
 	}
 	if s.gateway == nil {
 		return skip("gateway_unavailable")
+	}
+	if s.accounts != nil {
+		latest, err := s.accounts.GetByID(parent, account.ID)
+		if err != nil || !IsUSTCCapacityAccount(latest) {
+			return skip("account_unavailable")
+		}
+		account = copyAccountForUserInfoQuotaRefresh(latest)
+	}
+	if !account.IsSchedulable() {
+		return skip("account_unavailable")
 	}
 	if !account.IsModelSupported(model) {
 		return skip("model_not_supported")
@@ -654,6 +674,10 @@ func (s *USTCSpeedService) runProbeAttempt(parent context.Context, task USTCSpee
 	if err != nil {
 		return skip("invalid_endpoint")
 	}
+	proxyURL := ""
+	if account.Proxy != nil {
+		proxyURL = account.Proxy.URL()
+	}
 	sample := USTCSpeedSample{TaskID: &task.ID, RoundID: round, AccountID: account.ID, AccountName: account.Name, KeyScope: USTCKeyScope(account), Model: mapped, Source: "probe", Stream: task.Stream, APIMode: task.APIMode, Profile: "probe:" + speedProfileHash(string(body)), Reasoning: "unknown"}
 	if task.ThinkingMode == "off" || task.ThinkingMode == "on" {
 		sample.Reasoning = task.ThinkingMode
@@ -668,7 +692,31 @@ func (s *USTCSpeedService) runProbeAttempt(parent context.Context, task USTCSpee
 			probe.blockReason = "task_changed"
 			return false
 		}
-		probe.blockReason = s.gateway.speedProbeBlockReason(ctx, account, task, true)
+		guardAccount := account
+		if s.accounts != nil {
+			latest, err := s.accounts.GetByID(ctx, account.ID)
+			if err != nil || !IsUSTCCapacityAccount(latest) || !latest.IsSchedulable() {
+				probe.blockReason = "account_unavailable"
+				return false
+			}
+			latest = copyAccountForUserInfoQuotaRefresh(latest)
+			latestEndpoint, endpointErr := speedProbeURL(latest, task.APIMode)
+			latestProxyURL := ""
+			if latest.Proxy != nil {
+				latestProxyURL = latest.Proxy.URL()
+			}
+			if endpointErr != nil || latestEndpoint != endpoint || latestProxyURL != proxyURL ||
+				USTCKeyScope(latest) != sample.KeyScope || !latest.IsModelSupported(model) || latest.GetMappedModel(model) != mapped {
+				probe.blockReason = "account_changed"
+				return false
+			}
+			guardAccount = s.gateway.ustcAccountForAdmission(ctx, latest)
+			if guardAccount == nil {
+				probe.blockReason = "limits_unknown"
+				return false
+			}
+		}
+		probe.blockReason = s.gateway.speedProbeBlockReason(ctx, guardAccount, task, true)
 		return probe.blockReason == ""
 	}
 	ctx = context.WithValue(ctx, ustcSpeedProbeKey{}, probe)
@@ -684,10 +732,6 @@ func (s *USTCSpeedService) runProbeAttempt(parent context.Context, task USTCSpee
 	request.Header.Set("Content-Type", "application/json")
 	if task.Stream {
 		request.Header.Set("Accept", "text/event-stream")
-	}
-	proxyURL := ""
-	if account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
 	}
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
@@ -728,6 +772,8 @@ func (s *USTCSpeedService) runProbeAttempt(parent context.Context, task USTCSpee
 	if result.Status == "skipped" {
 		return skip(result.Reason)
 	}
-	s.persist(result)
+	if err := s.persist(result); err != nil {
+		return "error", "sample_write_failed"
+	}
 	return result.Status, result.Reason
 }

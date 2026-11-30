@@ -41,6 +41,7 @@ const (
 	UserInfoExtraSuffixParallel    = "max_parallel_requests"
 	UserInfoExtraSuffixTPM         = "tpm_limit"
 	UserInfoExtraSuffixLimitsKnown = "limits_known"
+	UserInfoExtraSuffixLimitsAt    = "limits_observed_at"
 )
 
 // UserInfoQuotaExtraKey 拼接 Extra 快照键。

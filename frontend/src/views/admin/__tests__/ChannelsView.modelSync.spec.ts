@@ -8,9 +8,10 @@ import {
 } from '@/constants/platformCatalog'
 import ChannelsView from '@/views/admin/ChannelsView.vue'
 
-const { listChannels, getGroups, syncPricingModels, showSuccess, showError } = vi.hoisted(() => ({
+const { listChannels, getGroups, getModelAllowlistCandidates, syncPricingModels, showSuccess, showError } = vi.hoisted(() => ({
   listChannels: vi.fn(),
   getGroups: vi.fn(),
+  getModelAllowlistCandidates: vi.fn(),
   syncPricingModels: vi.fn(),
   showSuccess: vi.fn(),
   showError: vi.fn()
@@ -19,7 +20,7 @@ const { listChannels, getGroups, syncPricingModels, showSuccess, showError } = v
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     channels: { list: listChannels, syncPricingModels },
-    groups: { getAll: getGroups },
+    groups: { getAll: getGroups, getModelAllowlistCandidates },
     settings: { getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false }) }
   }
 }))
@@ -44,8 +45,8 @@ function mountView() {
           template: '<section v-if="show"><slot /><slot name="footer" /></section>'
         }),
         PricingEntryCard: defineComponent({
-          props: ['entry'],
-          template: '<div class="pricing-entry">{{ entry.models.join(", ") }}</div>'
+          props: ['entry', 'modelSuggestions'],
+          template: '<div><div class="pricing-entry">{{ entry.models.join(", ") }}</div><div class="pricing-suggestions">{{ modelSuggestions.join(", ") }}</div></div>'
         }),
         DataTable: true,
         Pagination: true,
@@ -67,8 +68,9 @@ async function openDialog(wrapper: ReturnType<typeof mountView>) {
 }
 
 async function enablePlatform(wrapper: ReturnType<typeof mountView>, platform: string) {
-  const label = wrapper.findAll('label').find(label => label.text() === `admin.groups.platforms.${platform}`)
-  expect(label).toBeDefined()
+  const findPlatform = () => wrapper.findAll('label').find(label => label.text() === `admin.groups.platforms.${platform}`)
+  await vi.waitFor(() => expect(findPlatform()).toBeDefined())
+  const label = findPlatform()
   await label!.get('input[type="checkbox"]').setValue(true)
   await wrapper.findAll('button.channel-tab').find(button => button.text() === `admin.groups.platforms.${platform}`)!.trigger('click')
 }
@@ -126,6 +128,35 @@ describe('ChannelsView pricing model sync', () => {
     })
     await flushPromises()
     expect(visibleSyncButtons(wrapper)).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('changes reverse pricing suggestions with the selected group set', async () => {
+    getGroups.mockResolvedValue([
+      { id: 1, name: 'First Qoder group', platform: 'qoder_cn', status: 'active', rate_multiplier: 1 },
+      { id: 2, name: 'Second Qoder group', platform: 'qoder_cn', status: 'active', rate_multiplier: 1 }
+    ])
+    getModelAllowlistCandidates.mockImplementation(async (groupID: number) =>
+      groupID === 1 ? ['first-model', 'shared-model'] : ['second-model', 'shared-model']
+    )
+    const wrapper = mountView()
+    await openDialog(wrapper)
+    await enablePlatform(wrapper, 'qoder_cn')
+    const pricingLabel = wrapper.findAll('label').find(label => label.text() === 'admin.channels.form.modelPricing')!
+    const addPricingButton = pricingLabel.element.parentElement!.querySelector('button')
+    await wrapper.findAll('button').find(button => button.element === addPricingButton)!.trigger('click')
+    const groupCheckbox = (name: string) =>
+      wrapper.findAll('label').find(label => label.text().includes(name))!.get('input[type="checkbox"]')
+
+    await groupCheckbox('First Qoder group').setValue(true)
+    await flushPromises()
+    expect(wrapper.get('.pricing-suggestions').text()).toBe('first-model, shared-model')
+    await groupCheckbox('Second Qoder group').setValue(true)
+    await flushPromises()
+    expect(wrapper.get('.pricing-suggestions').text()).toBe('first-model, second-model, shared-model')
+    await groupCheckbox('First Qoder group').setValue(false)
+    await flushPromises()
+    expect(wrapper.get('.pricing-suggestions').text()).toBe('second-model, shared-model')
     wrapper.unmount()
   })
 

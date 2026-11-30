@@ -520,6 +520,7 @@ export default {
     },
     verification: {
       not_run: '未校验',
+      authorized: '已授权',
       passed: '通过',
       failed: '未通过',
       unsupported: '不支持校验'

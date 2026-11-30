@@ -21,6 +21,7 @@ describe('shared usage and export speed calculations', () => {
     expect(usageGenerationTPS(record({ first_token_ms: -1 }))).toBeNull()
     expect(usageOverallTPS(record({ duration_ms: 0 }))).toBeNull()
     expect(usageOverallTPS(record({ image_count: 1, billing_mode: 'image' }))).toBeNull()
+    expect(usageOverallTPS(record({ image_count: 1, billing_mode: 'token' }))).toBeNull()
   })
 })
 

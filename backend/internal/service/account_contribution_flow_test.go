@@ -66,11 +66,33 @@ func (s *contributionAdminStub) ValidateAccountGroupBindings(context.Context, []
 	return nil
 }
 
-func newContributionServiceForTest(admin AdminService) (*AccountContributionService, *contributionRepoStub) {
+type contributionAccountStub struct {
+	AccountRepository
+	admin *contributionAdminStub
+}
+
+func (s contributionAccountStub) GetByID(_ context.Context, id int64) (*Account, error) {
+	if id <= 0 || id > int64(len(s.admin.created)) {
+		return nil, ErrAccountNotFound
+	}
+	input := s.admin.created[id-1]
+	return &Account{ID: id, Platform: input.Platform, Type: input.Type, Credentials: input.Credentials}, nil
+}
+
+func (s contributionAccountStub) UpdateCredentials(_ context.Context, id int64, credentials map[string]any) error {
+	if id <= 0 || id > int64(len(s.admin.created)) {
+		return ErrAccountNotFound
+	}
+	s.admin.created[id-1].Credentials = credentials
+	return nil
+}
+
+func newContributionServiceForTest(admin *contributionAdminStub) (*AccountContributionService, *contributionRepoStub) {
 	repo := newContributionRepoStub()
 	return &AccountContributionService{
 		repo:         repo,
 		groupRepo:    newRewardGroupRepo(),
+		accountRepo:  contributionAccountStub{admin: admin},
 		adminService: admin,
 	}, repo
 }
@@ -283,6 +305,8 @@ func TestApproveWithoutTargetGroupsLeavesAccountUngrouped(t *testing.T) {
 	for _, call := range admin.updates {
 		require.Nil(t, call.input.GroupIDs, "未配置目标分组时不应写分组")
 	}
+	require.Len(t, admin.schedulables, 1)
+	require.False(t, admin.schedulables[0].schedulable)
 }
 
 func TestApproveRejectsNonPendingSubmission(t *testing.T) {
@@ -318,6 +342,7 @@ func TestRejectClearsCredentialsAndDeletesAccount(t *testing.T) {
 	require.Equal(t, AccountSubmissionRejected, rejected.Status)
 	require.Equal(t, "凭证无效", rejected.ReviewNote)
 	require.Equal(t, []int64{sub.AccountID}, admin.deleted)
+	require.Empty(t, admin.created[0].Credentials)
 
 	// 拒绝后该用户可再次提交（不计入配额）。
 	stored := repo.submissions[sub.ID]
@@ -376,9 +401,7 @@ func TestSubmitRejectsEmptyCredentialsWhenVerificationDisabled(t *testing.T) {
 	require.Contains(t, err.Error(), "api_key")
 }
 
-// 提交记录写入失败（例如并发撞上凭证指纹唯一索引）时必须回收已创建的账号，
-// 否则会留下一条带用户凭证、却没有归属记录的孤儿账号。
-func TestSubmitDiscardsAccountWhenSubmissionRecordFails(t *testing.T) {
+func TestSubmitReturnsTransactionErrorWhenSubmissionRecordFails(t *testing.T) {
 	admin := &contributionAdminStub{}
 	svc, repo := newContributionServiceForTest(admin)
 	task := seedTask(t, svc, nil)
@@ -388,10 +411,10 @@ func TestSubmitDiscardsAccountWhenSubmissionRecordFails(t *testing.T) {
 		TaskID: task.ID, UserID: 7, Platform: PlatformOpenAI,
 		Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-1"},
 	})
-	require.Error(t, err)
+	require.ErrorIs(t, err, repo.createSubmissionErr)
 
-	require.Len(t, admin.created, 1, "账号仍然会被创建")
-	require.Equal(t, []int64{1}, admin.deleted, "创建出的账号必须被回收")
+	require.Len(t, admin.created, 1)
+	require.Empty(t, admin.deleted, "the repository transaction rolls back account creation")
 	require.Empty(t, repo.submissions)
 }
 
@@ -414,7 +437,7 @@ func TestSubmitAuthorizedAppliesTaskAccountConfig(t *testing.T) {
 		Extra: map[string]any{"email": "user@example.com"},
 	})
 	require.NoError(t, err)
-	require.Equal(t, AccountVerifyNotRun, sub.VerificationStatus)
+	require.Equal(t, AccountVerifyAuthorized, sub.VerificationStatus)
 	require.Len(t, admin.created, 1)
 	require.NotNil(t, admin.created[0].RateMultiplier)
 	require.Equal(t, rate, *admin.created[0].RateMultiplier)

@@ -47,9 +47,9 @@ func TestUSTCPoolFullCommittedRPMDoesNotWaitForLongStreamClose(t *testing.T) {
 	svc.cfg.Gateway.Scheduling.FallbackWaitTimeout = 2 * time.Second
 	account := svc.accountRepo.(schedulerTestOpenAIAccountRepo).accounts[0]
 	scope := USTCKeyScope(&account)
-	stream, _, err := cache.USTCReserve(context.Background(), scope, USTCLimits{20, 20})
+	stream, _, err := cache.USTCReserve(context.Background(), scope, USTCLimits{RPM: 20, Parallel: 20})
 	require.NoError(t, err)
-	committed, err := cache.USTCCommit(context.Background(), stream, USTCLimits{20, 20})
+	committed, err := cache.USTCCommit(context.Background(), stream, USTCLimits{RPM: 20, Parallel: 20})
 	require.NoError(t, err)
 	require.True(t, committed)
 	defer cache.USTCRelease(context.Background(), stream)
@@ -115,7 +115,7 @@ func TestUSTCPoolBoundedQueueCancellationAndRefundWakeImmediately(t *testing.T) 
 	require.Less(t, time.Since(started), 200*time.Millisecond, "a refund event must not wait for the one-second fallback")
 	result.selection.ReleaseFunc()
 	require.Eventually(t, func() bool { return count() == 0 }, time.Second, time.Millisecond)
-	value, _ := cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{20, 20})
+	value, _ := cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{RPM: 20, Parallel: 20})
 	require.Equal(t, 19, value.Pending)
 	require.Zero(t, value.Used)
 }

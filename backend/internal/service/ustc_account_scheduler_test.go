@@ -287,6 +287,17 @@ func TestUSTCQuotaRemainingTrustOnlyGuardsLongProbeFailures(t *testing.T) {
 	require.False(t, trusted)
 }
 
+func TestUSTCQuotaOrderUsesWindowsSharedByEveryCandidate(t *testing.T) {
+	first := []ustcQuotaRemaining{{key: "3h", limit: 100, remaining: 10}, {key: "12h", limit: 100, remaining: 50}}
+	second := []ustcQuotaRemaining{{key: "3h", limit: 100, remaining: 5}, {key: "24h", limit: 100, remaining: 50}}
+	third := []ustcQuotaRemaining{{key: "12h", limit: 100, remaining: 60}, {key: "24h", limit: 100, remaining: 10}}
+	order := ustcQuotaWindowOrder(first, second, third)
+	require.Empty(t, order)
+	require.Zero(t, compareUSTCQuotaRemaining(first, second, order))
+	require.Zero(t, compareUSTCQuotaRemaining(second, third, order))
+	require.Zero(t, compareUSTCQuotaRemaining(first, third, order))
+}
+
 type ustcTestQuotaRefresher struct{ used float64 }
 
 func (f ustcTestQuotaRefresher) RefreshForScheduling(_ context.Context, account *Account) (*Account, error) {
@@ -504,7 +515,7 @@ func TestUSTCAbandonedSelectionRefundsAndSentFailuresKeepRPM(t *testing.T) {
 	require.NoError(t, err)
 	selection.ReleaseFunc()
 	account := svc.accountRepo.(schedulerTestOpenAIAccountRepo).accounts[0]
-	value, err := cache.USTCRead(ctx, USTCKeyScope(&account), USTCLimits{20, 20})
+	value, err := cache.USTCRead(ctx, USTCKeyScope(&account), USTCLimits{RPM: 20, Parallel: 20})
 	require.NoError(t, err)
 	require.Zero(t, value.Used)
 	require.Zero(t, value.Pending)
@@ -514,7 +525,7 @@ func TestUSTCAbandonedSelectionRefundsAndSentFailuresKeepRPM(t *testing.T) {
 	require.True(t, selection.ustcAdmission.commit(ctx))
 	selection.ustcAdmission.release()
 	selection.ReleaseFunc()
-	value, err = cache.USTCRead(ctx, USTCKeyScope(&account), USTCLimits{20, 20})
+	value, err = cache.USTCRead(ctx, USTCKeyScope(&account), USTCLimits{RPM: 20, Parallel: 20})
 	require.NoError(t, err)
 	require.Equal(t, 1, value.Used)
 	require.Zero(t, value.InFlight)
@@ -574,13 +585,13 @@ func TestUSTCHTTPTransportCommitsAtSendAndReleasesBodyForEveryAttempt(t *testing
 	account := svc.accountRepo.(schedulerTestOpenAIAccountRepo).accounts[0]
 	selection, err := svc.SelectAccountWithLoadAwareness(context.Background(), nil, "", "deepseek-flash", nil)
 	require.NoError(t, err)
-	value, _ := cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{20, 20})
+	value, _ := cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{RPM: 20, Parallel: 20})
 	require.Zero(t, value.Used)
 	require.Equal(t, 1, value.Pending)
 	req, _ := http.NewRequestWithContext(ContextWithUSTCAdmission(context.Background(), selection), "POST", "https://api.llm.ustc.edu.cn/v1/chat/completions", nil)
 	resp, err := svc.doOpenAIUpstream(req, "", &account)
 	require.NoError(t, err)
-	value, _ = cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{20, 20})
+	value, _ = cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{RPM: 20, Parallel: 20})
 	require.Equal(t, 1, value.Used)
 	require.Equal(t, 1, value.InFlight)
 	require.NoError(t, resp.Body.Close())
@@ -588,7 +599,7 @@ func TestUSTCHTTPTransportCommitsAtSendAndReleasesBodyForEveryAttempt(t *testing
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	selection.ReleaseFunc()
-	value, _ = cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{20, 20})
+	value, _ = cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{RPM: 20, Parallel: 20})
 	require.Equal(t, 2, value.Used)
 	require.Zero(t, value.InFlight)
 	require.Equal(t, 2, upstream.calls)

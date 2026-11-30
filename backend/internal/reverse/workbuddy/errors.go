@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -72,18 +73,21 @@ func (p *Provider) recordCreditFailure(account creditAccount, err error, header 
 
 // upstreamError converts an upstream failure into *reverse.UpstreamError.
 //
-// redactSecrets removes credential material from anything that may be surfaced
-// to a client or persisted in a log. Short values are skipped because replacing
-// them would corrupt ordinary words.
+// redactSecrets removes credential material from errors and logs. Longer
+// values take precedence when two credential values overlap.
 func redactSecrets(message string, secrets ...string) string {
+	tokens := make([]string, 0, len(secrets))
 	for _, secret := range secrets {
-		secret = strings.TrimSpace(secret)
-		if len(secret) < 8 {
-			continue
+		if token := strings.TrimSpace(secret); token != "" {
+			tokens = append(tokens, token)
 		}
-		message = strings.ReplaceAll(message, secret, "[redacted]")
 	}
-	return message
+	slices.SortFunc(tokens, func(a, b string) int { return len(b) - len(a) })
+	replacements := make([]string, 0, 2*len(tokens))
+	for _, token := range tokens {
+		replacements = append(replacements, token, "[redacted]")
+	}
+	return strings.NewReplacer(replacements...).Replace(message)
 }
 
 // credentialSecrets returns the token material that must never be echoed in an
@@ -106,10 +110,11 @@ func credentialSecrets(cred credential) []string {
 func upstreamError(status int, body string, header http.Header, secrets ...string) *reverse.UpstreamError {
 	out := reverse.NewUpstreamError(status, "", "")
 	raw := strings.TrimSpace(body)
-	defer func() { classifyResponse(out, status, raw) }()
-	// Runs after classifyResponse: classification uses the raw body, while the
-	// message handed to clients and logs must never echo credential material.
-	defer func() { out.Message = redactSecrets(out.Message, secrets...) }()
+	defer func() {
+		classifyResponse(out, status, raw)
+		out.Message = truncate(redactSecrets(out.Message, secrets...), 512)
+		out.Code = truncate(redactSecrets(out.Code, secrets...), 80)
+	}()
 	if raw == "" {
 		out.Message = "empty upstream response"
 		out.RetryAfter = parseRetryAfter(header, time.Now())
@@ -118,7 +123,7 @@ func upstreamError(status int, body string, header http.Header, secrets ...strin
 
 	var payload map[string]any
 	if errUnmarshal := json.Unmarshal([]byte(raw), &payload); errUnmarshal != nil {
-		out.Message = truncate(raw, 512)
+		out.Message = raw
 		out.RetryAfter = parseRetryAfter(header, time.Now())
 		return out
 	}
@@ -139,7 +144,7 @@ func upstreamError(status int, body string, header http.Header, secrets ...strin
 		message = firstNonEmpty(message, stringField(nested, "message"))
 	}
 	if message == "" {
-		message = truncate(raw, 512)
+		message = "WorkBuddy upstream request failed"
 	}
 	// 11128 carries localized display text that explains what the user must do;
 	// append it without replacing the upstream msg.

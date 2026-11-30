@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +31,8 @@ const (
 	// Streaming generations can legitimately run far longer than a short RPC.
 	// The stream is still bounded so an idle upstream cannot pin a connection
 	// forever; callers additionally cancel it when the client disconnects.
-	reverseStreamTimeout = 60 * time.Minute
+	reverseStreamTimeout          = 60 * time.Minute
+	workBuddyCreditCooldownReason = "workbuddy_credits_exhausted"
 
 	// Check-in is one request per account per day, so a single throttled
 	// response losing the day's reward is a bad trade. Retry the same kinds of
@@ -177,7 +179,7 @@ func (g *ReverseGateway) Forward(ctx context.Context, account *Account, body []b
 
 	resp, forwardErr := provider.Forward(callCtx, acc, body, stream)
 	if forwardErr == nil {
-		resp.Body = &reverseCancelReadCloser{ReadCloser: resp.Body, cancel: cancel}
+		resp.Body = g.wrapResponseBody(ctx, account, resp.Body, cancel)
 		return resp, nil
 	}
 	var upstreamErr *reverse.UpstreamError
@@ -190,7 +192,7 @@ func (g *ReverseGateway) Forward(ctx context.Context, account *Account, body []b
 		if err == nil {
 			resp, forwardErr = provider.Forward(callCtx, acc, body, stream)
 			if forwardErr == nil {
-				resp.Body = &reverseCancelReadCloser{ReadCloser: resp.Body, cancel: cancel}
+				resp.Body = g.wrapResponseBody(ctx, account, resp.Body, cancel)
 				return resp, nil
 			}
 			if !errors.As(forwardErr, &upstreamErr) {
@@ -232,7 +234,37 @@ func (g *ReverseGateway) Forward(ctx context.Context, account *Account, body []b
 
 type reverseCancelReadCloser struct {
 	io.ReadCloser
-	cancel context.CancelFunc
+	cancel    context.CancelFunc
+	observe   func(error)
+	errorOnce sync.Once
+}
+
+func (g *ReverseGateway) wrapResponseBody(ctx context.Context, account *Account, body io.ReadCloser, cancel context.CancelFunc) io.ReadCloser {
+	wrapped := &reverseCancelReadCloser{ReadCloser: body, cancel: cancel}
+	if g.accountRepo == nil || !IsReverseProvider(account.Platform, "workbuddy") {
+		return wrapped
+	}
+	accountID := account.ID
+	wrapped.observe = func(err error) {
+		var failure *reverse.UpstreamError
+		if !errors.As(err, &failure) || failure.Kind != string(reverse.FailureKindHardCredit) || failure.RetryAfter <= 0 {
+			return
+		}
+		cooldownCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer done()
+		if err := g.accountRepo.SetTempUnschedulable(cooldownCtx, accountID, time.Now().Add(failure.RetryAfter), workBuddyCreditCooldownReason); err != nil {
+			logger.LegacyPrintf("service.reverse", "persist WorkBuddy stream cooldown failed: account=%d err=%v", accountID, err)
+		}
+	}
+	return wrapped
+}
+
+func (c *reverseCancelReadCloser) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && c.observe != nil {
+		c.errorOnce.Do(func() { c.observe(err) })
+	}
+	return n, err
 }
 
 func (c *reverseCancelReadCloser) Close() error {
@@ -305,17 +337,61 @@ func (g *ReverseGateway) refreshAccount(ctx context.Context, account *Account) e
 	if err != nil {
 		return err
 	}
-	merged := mergeReverseCredentials(account.Credentials, updated)
-	// Upstream-provided token/domain values bypass the admin import validator;
-	// normalize (and reject CRLF/length violations) at the persistence boundary.
-	merged, err = normalizeReverseCredentials(account.Platform, merged)
+	latest, err = g.applyReverseCredentialUpdate(ctx, account, updated, true)
 	if err != nil {
 		return err
 	}
-	if err := persistAccountCredentials(ctx, g.accountRepo, account, merged); err != nil {
-		return err
-	}
+	account.Credentials = latest.Credentials
 	return nil
+}
+
+type reverseCredentialStore interface {
+	CompareAndSwapCredentials(context.Context, int64, map[string]any, map[string]any) (bool, error)
+}
+
+func (g *ReverseGateway) applyReverseCredentialUpdate(ctx context.Context, account *Account, updated map[string]any, refresh bool) (*Account, error) {
+	store, ok := g.accountRepo.(reverseCredentialStore)
+	if !ok {
+		return nil, errors.New("account repository cannot conditionally update credentials")
+	}
+	original := account.Credentials
+	for range 3 {
+		merged, err := normalizeReverseCredentials(account.Platform, mergeReverseCredentials(account.Credentials, updated))
+		if err != nil {
+			return nil, err
+		}
+		written, err := store.CompareAndSwapCredentials(ctx, account.ID, account.Credentials, merged)
+		if err != nil {
+			return nil, err
+		}
+		if written {
+			account.Credentials = merged
+			return account, nil
+		}
+		latest, err := g.accountRepo.GetByID(ctx, account.ID)
+		if err != nil {
+			return nil, err
+		}
+		if latest == nil {
+			return nil, ErrAccountNotFound
+		}
+		if refresh {
+			// A refresh is tied to the original authorization. Merge across
+			// unrelated settings edits only while the provider's fields match.
+			for key := range updated {
+				if !reflect.DeepEqual(latest.Credentials[key], original[key]) {
+					return latest, nil
+				}
+			}
+			for _, key := range []string{"access_token", "refresh_token", "device_token", "uid"} {
+				if !reflect.DeepEqual(latest.Credentials[key], original[key]) {
+					return latest, nil
+				}
+			}
+		}
+		account = latest
+	}
+	return nil, errors.New("reverse credentials changed concurrently")
 }
 
 // Refresh refreshes reverse credentials and returns the merged credential map.
@@ -462,6 +538,21 @@ func (g *ReverseGateway) ListModels(ctx context.Context, account *Account) ([]re
 		return nil, err
 	}
 	return catalog.Models, nil
+}
+
+func (g *ReverseGateway) ListLiveModels(ctx context.Context, account *Account) ([]reverse.Model, error) {
+	if g == nil {
+		return nil, errors.New("reverse gateway is not configured")
+	}
+	provider, acc, err := g.providerFor(account)
+	if err != nil {
+		return nil, err
+	}
+	live, ok := provider.(reverse.LiveModelProvider)
+	if !ok {
+		return nil, errors.New("reverse provider does not support live model verification")
+	}
+	return live.ListLiveModels(ctx, acc)
 }
 
 // ModelCatalog returns the upstream model catalog together with the parsing
@@ -665,12 +756,8 @@ func (g *ReverseGateway) PollLogin(ctx context.Context, sessionID string, actorU
 		if account.Platform != session.Platform {
 			return nil, errors.New("login platform does not match account platform")
 		}
-		merged := mergeReverseCredentials(account.Credentials, credentials)
-		merged, err = normalizeReverseCredentials(account.Platform, merged)
+		account, err = g.applyReverseCredentialUpdate(ctx, account, credentials, false)
 		if err != nil {
-			return nil, err
-		}
-		if err := persistAccountCredentials(ctx, g.accountRepo, account, merged); err != nil {
 			return nil, err
 		}
 		g.mu.Lock()

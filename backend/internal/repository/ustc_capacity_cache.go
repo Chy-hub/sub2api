@@ -44,6 +44,7 @@ local response_limit = tonumber(ARGV[9]) or -1
 local retry_ms = tonumber(ARGV[10]) or 0
 local refund = tonumber(ARGV[11]) or 0
 local lease_ms = tonumber(ARGV[12]) or 120000
+local observed_at = tonumber(ARGV[13]) or 0
 
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
@@ -94,10 +95,21 @@ if op == 'read' and redis.call('EXISTS', meta) == 0 then
   return {0, 1, 0, 0, cold_inflight, cold_pending, math.max(0, cold_available), 0, cold_state, cold_rpm, cold_parallel, 0, 0}
 end
 
--- Limits are supplied by authoritative account metadata on reads, reserves,
--- and commits. A switch from unlimited to bounded starts with one probe.
+-- Multiple account rows can represent one physical key. Ignore older snapshots
+-- and require a newer observation before widening either limit.
+local stored_observation = tonumber(redis.call('HGET', meta, 'limits_observed_at') or '0')
+if observed_at < stored_observation then
+  rpm_arg = -1
+  parallel_arg = -1
+end
 if rpm_arg >= 0 and parallel_arg >= 0 then
   local old_rpm = redis.call('HGET', meta, 'rpm')
+  local old_parallel = tonumber(redis.call('HGET', meta, 'parallel') or '-1')
+  if observed_at == stored_observation then
+    local old_rpm_limit = tonumber(old_rpm) or -1
+    if old_rpm_limit > 0 and (rpm_arg == 0 or rpm_arg > old_rpm_limit) then rpm_arg = old_rpm_limit end
+    if old_parallel > 0 and (parallel_arg == 0 or parallel_arg > old_parallel) then parallel_arg = old_parallel end
+  end
   if not old_rpm then
     if state ~= 'sync_wait' then
       local unknown_state = state ~= nil and state ~= 'ready' and state ~= 'verify_one'
@@ -137,15 +149,7 @@ if rpm_arg >= 0 and parallel_arg >= 0 then
     if learned_cap > 0 then next_cap = math.min(next_cap, learned_cap) end
     redis.call('HSET', meta, 'epoch', epoch, 'used', used, 'state', state, 'waited', waited, 'active', active, 'deadline', deadline, 'cap', next_cap)
   end
-  -- Parallel may only tighten here. Duplicate rows for the same physical key
-  -- can carry a stale (larger) limit; overwriting with it would over-admit.
-  -- A real upstream increase is applied when the state is rebuilt.
-  local old_parallel = tonumber(redis.call('HGET', meta, 'parallel') or '-1')
-  local next_parallel = parallel_arg
-  if old_parallel > 0 and parallel_arg > 0 then
-    next_parallel = math.min(old_parallel, parallel_arg)
-  end
-  redis.call('HSET', meta, 'rpm', rpm_arg, 'parallel', next_parallel)
+  redis.call('HSET', meta, 'rpm', rpm_arg, 'parallel', parallel_arg, 'limits_observed_at', observed_at)
 elseif not state then
   state = 'verify_one'
   epoch = math.max(epoch, 1)
@@ -745,11 +749,13 @@ func (c *RPMCacheImpl) runUSTCCapacity(ctx context.Context, scope, op, id string
 		return ustcCapacitySnapshot{}, err
 	}
 	rpm, parallel := -1, -1
+	var observedAt int64
 	if limits != nil {
 		if err := validateUSTCLimits(*limits); err != nil {
 			return ustcCapacitySnapshot{}, err
 		}
 		rpm, parallel = limits.RPM, limits.Parallel
+		observedAt = limits.ObservedAtMS
 	}
 	status, remaining, responseLimit, retryMS, refund := -1, -1, -1, int64(0), 0
 	if feedback != nil {
@@ -771,7 +777,7 @@ func (c *RPMCacheImpl) runUSTCCapacity(ctx context.Context, scope, op, id string
 	}
 	value, err := ustcCapacityScript.Run(ctx, c.rdb, keys,
 		op, id, epoch, boolInt(probe), rpm, parallel, status, remaining,
-		responseLimit, retryMS, refund, leaseMS).Result()
+		responseLimit, retryMS, refund, leaseMS, observedAt).Result()
 	if err != nil {
 		return ustcCapacitySnapshot{}, fmt.Errorf("ustc capacity %s: %w", op, err)
 	}

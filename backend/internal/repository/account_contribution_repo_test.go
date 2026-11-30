@@ -16,7 +16,7 @@ func newContributionRepoSQLMock(t *testing.T) (service.AccountContributionReposi
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	return NewAccountContributionRepository(db), mock
+	return NewAccountContributionRepository(nil, db), mock
 }
 
 func accountTaskRows() *sqlmock.Rows {
@@ -32,7 +32,7 @@ func accountSubmissionRows() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{
 		"id", "task_id", "user_id", "account_id", "status", "verification_status",
 		"verification_error", "model_count", "credential_fingerprint", "reviewed_by", "reviewed_at",
-		"review_note", "reward_subscription_id", "reward_granted_at", "created_at", "updated_at",
+		"review_note", "reward_subscription_id", "reward_granted_at", "created_at", "updated_at", "review_config",
 	})
 }
 
@@ -113,10 +113,10 @@ func TestAccountContributionRepoCreateSubmission(t *testing.T) {
 	now := time.Now().UTC()
 
 	mock.ExpectQuery("INSERT INTO account_submissions").
-		WithArgs(int64(1), int64(7), int64(42), "pending", "passed", "", 12, "fp-1").
+		WithArgs(int64(1), int64(7), int64(42), "pending", "passed", "", 12, "fp-1", sqlmock.AnyArg()).
 		WillReturnRows(accountSubmissionRows().AddRow(
 			5, 1, 7, 42, "pending", "passed", "", 12, "fp-1",
-			nil, nil, "", nil, nil, now, now,
+			nil, nil, "", nil, nil, now, now, `{"reward_group_id":2,"reward_days":30}`,
 		))
 
 	sub := &service.AccountSubmission{
@@ -176,7 +176,7 @@ func TestAccountContributionRepoFindActiveByFingerprint(t *testing.T) {
 		WithArgs("fp-1").
 		WillReturnRows(accountSubmissionRows().AddRow(
 			5, 1, 7, 42, "pending", "passed", "", 12, "fp-1",
-			nil, nil, "", nil, nil, now, now,
+			nil, nil, "", nil, nil, now, now, `{"reward_group_id":2,"reward_days":30}`,
 		))
 
 	sub, err := repo.FindActiveByFingerprint(context.Background(), "fp-1")
@@ -199,7 +199,7 @@ func TestAccountContributionRepoUpdateSubmissionSetsReward(t *testing.T) {
 		).
 		WillReturnRows(accountSubmissionRows().AddRow(
 			5, 1, 7, 42, "approved", "passed", "", 12, "fp-1",
-			reviewer, now, "ok", rewardSub, now, now, now,
+			reviewer, now, "ok", rewardSub, now, now, now, `{"reward_group_id":2,"reward_days":30}`,
 		))
 
 	sub := &service.AccountSubmission{

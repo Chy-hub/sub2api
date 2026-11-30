@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -212,6 +213,32 @@ func TestExportDataExcludesSparkShadow(t *testing.T) {
 	require.Len(t, resp.Data.Accounts, 1, "影子应被排除,仅导出母账号")
 	require.Equal(t, "mother", resp.Data.Accounts[0].Name)
 	require.Equal(t, 1, resp.Data.SkippedShadows, "跳过的影子数量应透出")
+}
+
+type contributionExportRepo struct {
+	service.AccountContributionRepository
+}
+
+func (contributionExportRepo) UnapprovedAccountIDs(context.Context, []int64) (map[int64]struct{}, error) {
+	return map[int64]struct{}{2: {}}, nil
+}
+
+func TestExportDataExcludesUnapprovedContribution(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	admin := newStubAdminService()
+	admin.accounts = []service.Account{{ID: 1, Name: "ordinary"}, {ID: 2, Name: "awaiting review"}}
+	handler := &AccountHandler{adminService: admin, contributionRepo: contributionExportRepo{}}
+	router.GET("/accounts/data", handler.ExportData)
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/accounts/data?include_proxies=false", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var result struct{ Data DataPayload }
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+	require.Equal(t, 1, result.Data.SkippedUnapproved)
+	require.Len(t, result.Data.Accounts, 1)
+	require.Equal(t, "ordinary", result.Data.Accounts[0].Name)
 }
 
 func TestExportDataPassesAccountFiltersAndSort(t *testing.T) {

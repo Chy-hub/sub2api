@@ -114,6 +114,7 @@ type USTCSpeedTask struct {
 	Progress      *USTCSpeedTaskProgress `json:"progress,omitempty"`
 	LeaseUntil    *time.Time             `json:"lease_until,omitempty"`
 	LeaseRevision *int64                 `json:"-"`
+	LeaseOwner    string                 `json:"-"`
 }
 
 type USTCSpeedActiveProbe struct {
@@ -316,8 +317,7 @@ type USTCSpeedRepository interface {
 	SaveTask(context.Context, *USTCSpeedTask) error
 	DeleteTask(context.Context, int64) error
 	ClaimTask(context.Context, int64, string, time.Duration, bool, int64) (bool, error)
-	// ReleaseOrphanTasks clears tasks left in "running" by a previous process.
-	// Single-instance deployments only; a live multi-instance run is cancelled.
+	// ReleaseOrphanTasks clears running tasks whose heartbeat lease has expired.
 	ReleaseOrphanTasks(context.Context) (int64, error)
 	FinishTask(context.Context, int64, string, time.Time, string, string) error
 	UpdateTaskProgress(context.Context, int64, string, *USTCSpeedTaskProgress) error
@@ -326,3 +326,5 @@ type USTCSpeedRepository interface {
 	GetRuntime(context.Context, string) (*USTCSpeedRuntime, error)
 	SaveRuntime(context.Context, string, *USTCSpeedRuntime) error
 }
+
+const USTCSpeedTaskLease = 30 * time.Second

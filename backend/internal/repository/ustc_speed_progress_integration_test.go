@@ -59,3 +59,37 @@ func TestUSTCSpeedProgressPersistenceAndLeaseOwnership(t *testing.T) {
 	require.Equal(t, "new-owner", got.Progress.RunID)
 	require.Zero(t, got.Progress.Completed)
 }
+
+func TestUSTCSpeedRecoveryReclaimsExpiredLeaseAndKeepsLiveOwner(t *testing.T) {
+	ctx := context.Background()
+	repo := NewUSTCSpeedRepository(integrationDB)
+	active, expired := service.DefaultUSTCSpeedTask(), service.DefaultUSTCSpeedTask()
+	for _, task := range []*service.USTCSpeedTask{&active, &expired} {
+		task.Name = "recovery-" + uuid.NewString()
+		require.NoError(t, repo.SaveTask(ctx, task))
+		t.Cleanup(func() { require.NoError(t, repo.DeleteTask(ctx, task.ID)) })
+	}
+	ok, err := repo.ClaimTask(ctx, active.ID, "live", 5*time.Second, true, active.Revision)
+	require.NoError(t, err)
+	require.True(t, ok)
+	initial, err := repo.GetTask(ctx, active.ID)
+	require.NoError(t, err)
+	require.NoError(t, repo.UpdateTaskProgress(ctx, active.ID, "live", initial.Progress))
+
+	ok, err = repo.ClaimTask(ctx, expired.ID, "abandoned", -time.Second, true, expired.Revision)
+	require.NoError(t, err)
+	require.True(t, ok)
+	count, err := repo.ReleaseOrphanTasks(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+
+	current, err := repo.GetTask(ctx, active.ID)
+	require.NoError(t, err)
+	require.Equal(t, "live", current.LeaseOwner)
+	require.True(t, current.LeaseUntil.After(*initial.LeaseUntil))
+	abandoned, err := repo.GetTask(ctx, expired.ID)
+	require.NoError(t, err)
+	require.Equal(t, "cancelled", abandoned.LastStatus)
+	require.Equal(t, "lease_expired", abandoned.Progress.Reason)
+	require.Nil(t, abandoned.LeaseUntil)
+}

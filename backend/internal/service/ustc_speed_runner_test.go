@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -78,6 +79,7 @@ type ustcSpeedRunnerRepository struct {
 	acquireCalls   int
 	releaseCalls   int
 	inserted       []USTCSpeedSample
+	insertErr      error
 }
 
 func (r *ustcSpeedRunnerRepository) GetRuntime(_ context.Context, scope string) (*USTCSpeedRuntime, error) {
@@ -127,6 +129,9 @@ func (r *ustcSpeedRunnerRepository) ReleaseKey(context.Context, string, string) 
 func (r *ustcSpeedRunnerRepository) InsertSample(_ context.Context, sample *USTCSpeedSample) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.insertErr != nil {
+		return r.insertErr
+	}
 	r.inserted = append(r.inserted, *sample)
 	return nil
 }
@@ -351,6 +356,62 @@ func TestUSTCSpeedManualProbeUsesSharedAdmissionAndOneRequest(t *testing.T) {
 	require.Equal(t, "success", inserted[0].Status)
 	require.Equal(t, 1, acquireCalls)
 	require.Equal(t, 1, releaseCalls)
+}
+
+func TestUSTCSpeedProbeReportsSampleWriteFailure(t *testing.T) {
+	speed, _, repo, _, upstream, account := newUSTCSpeedRunnerFixture()
+	repo.insertErr = errors.New("fixture write failure")
+	task := DefaultUSTCSpeedTask()
+	status, reason := speed.runProbe(context.Background(), task, &account, "deepseek-flash", "prompt", "round", time.Now())
+	require.Equal(t, "error", status)
+	require.Equal(t, "sample_write_failed", reason)
+	require.EqualValues(t, 1, speed.dropped.Load())
+	calls, _ := upstream.snapshot()
+	require.Equal(t, 1, calls)
+}
+
+type ustcSpeedAccountLookup struct {
+	AccountRepository
+	get func() *Account
+}
+
+func (r ustcSpeedAccountLookup) GetByID(context.Context, int64) (*Account, error) {
+	return r.get(), nil
+}
+
+func TestUSTCSpeedProbeRechecksAccountAfterReservation(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*Account)
+		reason string
+	}{
+		{"disabled", func(a *Account) { a.Schedulable = false }, "account_unavailable"},
+		{"rotated", func(a *Account) { a.Credentials["api_key"] = "other-fixture-key" }, "account_changed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			speed, _, _, cache, upstream, account := newUSTCSpeedRunnerFixture()
+			updated := copyAccountForUserInfoQuotaRefresh(&account)
+			test.change(updated)
+			reads := 0
+			speed.accounts = ustcSpeedAccountLookup{get: func() *Account {
+				reads++
+				if reads == 1 {
+					return &account
+				}
+				return updated
+			}}
+			task := DefaultUSTCSpeedTask()
+			status, reason := speed.runProbe(context.Background(), task, &account, "deepseek-flash", "prompt", "round", time.Now())
+			require.Equal(t, "skipped", status)
+			require.Equal(t, test.reason, reason)
+			calls, _ := upstream.snapshot()
+			require.Zero(t, calls)
+			capacity, err := cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{RPM: 20, Parallel: 20})
+			require.NoError(t, err)
+			require.Zero(t, capacity.Pending)
+			require.Zero(t, capacity.Used)
+		})
+	}
 }
 
 func TestUSTCSpeedManualProbeRefusesUnsafeConditions(t *testing.T) {
@@ -583,7 +644,11 @@ type ustcSpeedPolicyRunRepo struct {
 func (r *ustcSpeedPolicyRunRepo) GetTask(context.Context, int64) (*USTCSpeedTask, error) {
 	return &r.task, nil
 }
-func (r *ustcSpeedPolicyRunRepo) ClaimTask(context.Context, int64, string, time.Duration, bool, int64) (bool, error) {
+func (r *ustcSpeedPolicyRunRepo) ClaimTask(_ context.Context, _ int64, owner string, ttl time.Duration, _ bool, revision int64) (bool, error) {
+	r.task.LeaseOwner = owner
+	r.task.LeaseRevision = &revision
+	until := time.Now().Add(ttl)
+	r.task.LeaseUntil = &until
 	return true, nil
 }
 func (r *ustcSpeedPolicyRunRepo) FinishTask(_ context.Context, _ int64, _ string, _ time.Time, status, _ string) error {
@@ -638,7 +703,9 @@ func TestUSTCSpeedSavedPolicyBypassesTaskConstraintsOnly(t *testing.T) {
 			}
 			calls, _ := upstream.snapshot()
 			require.Equal(t, tc.wantCalls, calls)
-			require.Equal(t, task, repo.task, "running must not mutate the saved task")
+			saved := repo.task
+			saved.LeaseOwner, saved.LeaseRevision, saved.LeaseUntil = "", nil, nil
+			require.Equal(t, task, saved, "running must not mutate the saved task configuration")
 		})
 	}
 }

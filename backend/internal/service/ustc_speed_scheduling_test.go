@@ -60,20 +60,29 @@ func TestUSTCSpeedEditedOrDeletedTaskStopsBeforeDispatch(t *testing.T) {
 
 func TestUSTCSpeedRunningSnapshotSurvivesEditsButNotDisableOrExpiredLease(t *testing.T) {
 	for _, tc := range []struct {
-		name                   string
-		enabled, expired, want bool
+		name     string
+		owner    string
+		revision int64
+		enabled  bool
+		expired  bool
+		want     bool
 	}{
-		{"edited", true, false, true}, {"disabled", false, false, false}, {"expired", true, true, false},
+		{"edited", "owner", 2, true, false, true},
+		{"disabled", "owner", 2, false, false, false},
+		{"expired", "owner", 1, true, true, false},
+		{"reclaimed", "other-owner", 1, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			original := DefaultUSTCSpeedTask()
 			original.ID, original.Revision, original.Enabled = 1, 1, true
+			original.LeaseOwner = "owner"
 			until := time.Now().Add(time.Minute)
 			if tc.expired {
 				until = time.Now().Add(-time.Second)
 			}
 			current := original
-			current.Revision, current.Enabled, current.LeaseRevision, current.LeaseUntil = 2, tc.enabled, &original.Revision, &until
+			current.Revision, current.Enabled, current.LeaseRevision, current.LeaseUntil = tc.revision, tc.enabled, &original.Revision, &until
+			current.LeaseOwner = tc.owner
 			svc := NewUSTCSpeedService(&ustcSpeedTaskRevisionRepo{task: &current}, nil, nil)
 			require.Equal(t, tc.want, svc.speedTaskCurrent(context.Background(), original))
 		})

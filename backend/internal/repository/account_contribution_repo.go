@@ -7,16 +7,51 @@ import (
 	"errors"
 	"fmt"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 type accountContributionRepository struct {
-	sql *sql.DB
+	client *dbent.Client
+	sql    *sql.DB
 }
 
 // NewAccountContributionRepository 创建账号贡献任务仓储。
-func NewAccountContributionRepository(sqlDB *sql.DB) service.AccountContributionRepository {
-	return &accountContributionRepository{sql: sqlDB}
+func NewAccountContributionRepository(client *dbent.Client, sqlDB *sql.DB) service.AccountContributionRepository {
+	return &accountContributionRepository{client: client, sql: sqlDB}
+}
+
+// WithUserTaskLock joins account, subscription and contribution writes in one
+// transaction. A task/user pair serializes both submission limits and rewards.
+func (r *accountContributionRepository) WithUserTaskLock(ctx context.Context, taskID, userID int64, run func(context.Context) error) error {
+	tx, err := r.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	txCtx := dbent.NewTxContext(ctx, tx)
+	if _, err := tx.Client().ExecContext(txCtx, `SELECT pg_advisory_xact_lock(
+		hashtextextended('account_contribution:' || $1::text || ':' || $2::text, 0))`, taskID, userID); err != nil {
+		return err
+	}
+	if err := run(txCtx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type contributionScanFunc func(...any) error
+
+func (f contributionScanFunc) Scan(dest ...any) error { return f(dest...) }
+
+func (r *accountContributionRepository) queryRow(ctx context.Context, query string, args ...any) contributionRowScanner {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		return contributionScanFunc(func(dest ...any) error {
+			return scanSingleRow(ctx, tx.Client(), query, args, dest...)
+		})
+	}
+	return r.sql.QueryRowContext(ctx, query, args...)
 }
 
 const accountTaskSelectColumns = `id, name, description, enabled, platform, account_types, target_group_ids,
@@ -84,9 +119,13 @@ func (r *accountContributionRepository) UpdateTask(ctx context.Context, task *se
 }
 
 func (r *accountContributionRepository) GetTaskByID(ctx context.Context, id int64) (*service.AccountTask, error) {
-	row := r.sql.QueryRowContext(ctx, `
-		SELECT `+accountTaskSelectColumns+`
-		FROM account_tasks WHERE id = $1 AND deleted_at IS NULL`, id)
+	query := `
+		SELECT ` + accountTaskSelectColumns + `
+		FROM account_tasks WHERE id = $1 AND deleted_at IS NULL`
+	if dbent.TxFromContext(ctx) != nil {
+		query += " FOR SHARE"
+	}
+	row := r.queryRow(ctx, query, id)
 	task, err := scanAccountTask(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -100,7 +139,7 @@ func (r *accountContributionRepository) GetTaskByID(ctx context.Context, id int6
 // GetTaskByIDIncludingDeleted 读取任务时不排除软删除记录。
 // 审核一条待审提交需要任务配置（入组、奖励），而任务被删除后这些提交仍然有效。
 func (r *accountContributionRepository) GetTaskByIDIncludingDeleted(ctx context.Context, id int64) (*service.AccountTask, error) {
-	row := r.sql.QueryRowContext(ctx, `
+	row := r.queryRow(ctx, `
 		SELECT `+accountTaskSelectColumns+`
 		FROM account_tasks WHERE id = $1`, id)
 	task, err := scanAccountTask(row)
@@ -201,19 +240,27 @@ func accountTypesOrEmpty(values []string) []string {
 
 const accountSubmissionSelectColumns = `id, task_id, user_id, account_id, status, verification_status,
 	verification_error, model_count, credential_fingerprint, reviewed_by, reviewed_at,
-	review_note, reward_subscription_id, reward_granted_at, created_at, updated_at`
+	review_note, reward_subscription_id, reward_granted_at, created_at, updated_at, review_config`
 
 func (r *accountContributionRepository) CreateSubmission(ctx context.Context, sub *service.AccountSubmission) error {
-	row := r.sql.QueryRowContext(ctx, `
+	config, err := json.Marshal(sub.ReviewConfig)
+	if err != nil {
+		return err
+	}
+	row := r.queryRow(ctx, `
 		INSERT INTO account_submissions (
 			task_id, user_id, account_id, status, verification_status, verification_error,
-			model_count, credential_fingerprint
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			model_count, credential_fingerprint, review_config
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 		RETURNING `+accountSubmissionSelectColumns,
 		sub.TaskID, sub.UserID, sub.AccountID, sub.Status, sub.VerificationStatus,
-		sub.VerificationError, sub.ModelCount, sub.CredentialFingerprint,
+		sub.VerificationError, sub.ModelCount, sub.CredentialFingerprint, config,
 	)
 	created, err := scanAccountSubmission(row)
+	var pgErr *pq.Error
+	if errors.As(err, &pgErr) && pgErr.Constraint == "idx_account_submissions_fingerprint_active" {
+		return service.ErrAccountSubmissionExists
+	}
 	if err != nil {
 		return err
 	}
@@ -245,7 +292,7 @@ func (r *accountContributionRepository) UpdateSubmission(ctx context.Context, su
 func (r *accountContributionRepository) UpdateSubmissionIfStatus(
 	ctx context.Context, sub *service.AccountSubmission, fromStatus string,
 ) (bool, error) {
-	row := r.sql.QueryRowContext(ctx, `
+	row := r.queryRow(ctx, `
 		UPDATE account_submissions SET
 			status = $2, verification_status = $3, verification_error = $4, model_count = $5,
 			reviewed_by = $6, reviewed_at = $7, review_note = $8,
@@ -268,7 +315,7 @@ func (r *accountContributionRepository) UpdateSubmissionIfStatus(
 }
 
 func (r *accountContributionRepository) GetSubmissionByID(ctx context.Context, id int64) (*service.AccountSubmission, error) {
-	row := r.sql.QueryRowContext(ctx,
+	row := r.queryRow(ctx,
 		`SELECT `+accountSubmissionSelectColumns+` FROM account_submissions WHERE id = $1`, id)
 	sub, err := scanAccountSubmission(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -317,7 +364,7 @@ func (r *accountContributionRepository) querySubmissions(ctx context.Context, qu
 
 func (r *accountContributionRepository) CountUserSubmissions(ctx context.Context, taskID, userID int64) (int, error) {
 	var count int
-	err := r.sql.QueryRowContext(ctx,
+	err := r.queryRow(ctx,
 		`SELECT COUNT(*) FROM account_submissions WHERE task_id = $1 AND user_id = $2 AND status <> 'rejected'`,
 		taskID, userID).Scan(&count)
 	return count, err
@@ -342,12 +389,34 @@ func (r *accountContributionRepository) FindActiveByFingerprint(ctx context.Cont
 
 func (r *accountContributionRepository) HasUserReward(ctx context.Context, taskID, userID int64) (bool, error) {
 	var exists bool
-	err := r.sql.QueryRowContext(ctx, `
+	err := r.queryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM account_submissions
 			WHERE task_id = $1 AND user_id = $2 AND reward_granted_at IS NOT NULL
 		)`, taskID, userID).Scan(&exists)
 	return exists, err
+}
+
+func (r *accountContributionRepository) UnapprovedAccountIDs(ctx context.Context, accountIDs []int64) (map[int64]struct{}, error) {
+	unapproved := make(map[int64]struct{})
+	if len(accountIDs) == 0 {
+		return unapproved, nil
+	}
+	rows, err := r.sql.QueryContext(ctx, `
+		SELECT account_id FROM account_submissions
+		WHERE status <> 'approved' AND account_id = ANY($1)`, pq.Array(accountIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		unapproved[id] = struct{}{}
+	}
+	return unapproved, rows.Err()
 }
 
 func scanAccountSubmission(row contributionRowScanner) (*service.AccountSubmission, error) {
@@ -357,11 +426,12 @@ func scanAccountSubmission(row contributionRowScanner) (*service.AccountSubmissi
 		reviewedAt      sql.NullTime
 		rewardSubID     sql.NullInt64
 		rewardGrantedAt sql.NullTime
+		reviewConfig    []byte
 	)
 	if err := row.Scan(
 		&sub.ID, &sub.TaskID, &sub.UserID, &sub.AccountID, &sub.Status, &sub.VerificationStatus,
 		&sub.VerificationError, &sub.ModelCount, &sub.CredentialFingerprint, &reviewedBy, &reviewedAt,
-		&sub.ReviewNote, &rewardSubID, &rewardGrantedAt, &sub.CreatedAt, &sub.UpdatedAt,
+		&sub.ReviewNote, &rewardSubID, &rewardGrantedAt, &sub.CreatedAt, &sub.UpdatedAt, &reviewConfig,
 	); err != nil {
 		return nil, err
 	}
@@ -380,6 +450,11 @@ func scanAccountSubmission(row contributionRowScanner) (*service.AccountSubmissi
 	if rewardGrantedAt.Valid {
 		value := rewardGrantedAt.Time
 		sub.RewardGrantedAt = &value
+	}
+	if len(reviewConfig) > 0 {
+		if err := json.Unmarshal(reviewConfig, &sub.ReviewConfig); err != nil {
+			return nil, err
+		}
 	}
 	return &sub, nil
 }

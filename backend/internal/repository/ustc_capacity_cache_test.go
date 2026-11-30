@@ -1105,7 +1105,7 @@ func TestUSTCCapacityOrdinaryProbeErrorUsesValidQuotaHeaders(t *testing.T) {
 func TestUSTCCapacityUnlimitedMetadataPreservesLearnedCapAndCooldown(t *testing.T) {
 	cache, _, server := newUSTCCapacityTestCache(t)
 	ctx := context.Background()
-	bounded := service.USTCLimits{RPM: 10}
+	bounded := service.USTCLimits{RPM: 10, ObservedAtMS: 1000}
 	const scope = "learned-unlimited"
 
 	probe, _, err := cache.USTCReserve(ctx, scope, bounded)
@@ -1122,7 +1122,7 @@ func TestUSTCCapacityUnlimitedMetadataPreservesLearnedCapAndCooldown(t *testing.
 	}))
 	require.NoError(t, cache.USTCRelease(ctx, probe))
 
-	unlimited := service.USTCLimits{}
+	unlimited := service.USTCLimits{ObservedAtMS: 2000}
 	capacity, err := cache.USTCRead(ctx, scope, unlimited)
 	require.NoError(t, err)
 	keys, err := cache.ustcCapacityKeys(scope)
@@ -1179,6 +1179,30 @@ func TestUSTCCapacityUnlimitedMetadataPreservesLearnedCapAndCooldown(t *testing.
 	for _, ticket := range tickets {
 		require.NoError(t, cache.USTCRelease(ctx, ticket))
 	}
+}
+
+func TestUSTCCapacityIgnoresStaleSnapshotsAndAppliesNewParallelLimit(t *testing.T) {
+	cache, _, _ := newUSTCCapacityTestCache(t)
+	ctx := context.Background()
+	known := service.USTCLimits{RPM: 20, Parallel: 1, ObservedAtMS: 2000}
+	primeUSTCCapacity(t, cache, "shared-observation", known)
+	ticket, _, err := cache.USTCReserve(ctx, "shared-observation", known)
+	require.NoError(t, err)
+	require.NotNil(t, ticket)
+
+	for _, observedAt := range []int64{0, 1000, 2000} {
+		older := service.USTCLimits{ObservedAtMS: observedAt}
+		capacity, err := cache.USTCRead(ctx, "shared-observation", older)
+		require.NoError(t, err)
+		require.Zero(t, capacity.Available)
+		require.Equal(t, 1, *capacity.ParallelLimit)
+	}
+
+	newer := service.USTCLimits{RPM: 20, Parallel: 2, ObservedAtMS: 3000}
+	capacity, err := cache.USTCRead(ctx, "shared-observation", newer)
+	require.NoError(t, err)
+	require.Equal(t, 1, capacity.Available)
+	require.Equal(t, 2, *capacity.ParallelLimit)
 }
 
 func TestUSTCCapacityOrdinaryProbeErrorExpiresWithoutFalseRecoveryFlag(t *testing.T) {

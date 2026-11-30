@@ -110,6 +110,14 @@ func (s *contributionRepoStub) CreateSubmission(_ context.Context, sub *AccountS
 	return nil
 }
 
+func (s *contributionRepoStub) WithUserTaskLock(ctx context.Context, _, _ int64, run func(context.Context) error) error {
+	return run(ctx)
+}
+
+func (s *contributionRepoStub) UnapprovedAccountIDs(_ context.Context, _ []int64) (map[int64]struct{}, error) {
+	return nil, nil
+}
+
 func (s *contributionRepoStub) UpdateSubmission(_ context.Context, sub *AccountSubmission) error {
 	cloned := *sub
 	s.submissions[sub.ID] = &cloned

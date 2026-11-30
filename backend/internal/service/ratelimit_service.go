@@ -379,8 +379,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		gjson.GetBytes(responseBody, "error.type").String() == string(reverse.FailureKindHardCredit) {
 		now := time.Now()
 		if resetAt := parseRetryAfterResetTime(headers, now); resetAt != nil && resetAt.After(now) {
-			const reason = "workbuddy_credits_exhausted"
-			if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, *resetAt, reason); err != nil {
+			if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, *resetAt, workBuddyCreditCooldownReason); err != nil {
 				slog.Warn("workbuddy_credit_cooldown_failed", "account_id", account.ID, "error", err)
 			}
 			return false

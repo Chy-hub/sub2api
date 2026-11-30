@@ -137,7 +137,7 @@ func TestUSTCPreviousResponseKeepsItsKeyWhenFullInBothSchedulers(t *testing.T) {
 			bound, err := store.GetResponseAccount(ctx, 0, "resp_ustc")
 			require.NoError(t, err)
 			require.Equal(t, int64(1), bound)
-			value, _ := cache.USTCRead(ctx, USTCKeyScope(&accounts[1]), USTCLimits{20, 20})
+			value, _ := cache.USTCRead(ctx, USTCKeyScope(&accounts[1]), USTCLimits{RPM: 20, Parallel: 20})
 			require.Zero(t, value.Pending)
 		})
 	}
