@@ -1,6 +1,7 @@
 package workbuddy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -53,6 +54,10 @@ func (p *Provider) Forward(ctx context.Context, acc *reverse.Account, ccBody []b
 	model := requestModel(ccBody)
 	if model == "" {
 		return nil, errors.New("workbuddy: request body is missing a model")
+	}
+	account := creditAccount{id: acc.ID, region: cred.region, uid: cred.uid}
+	if err := p.checkCreditCooldown(account); err != nil {
+		return nil, err
 	}
 
 	conversation := conversationKey(ccBody)
@@ -131,21 +136,24 @@ func (p *Provider) Forward(ctx context.Context, acc *reverse.Account, ccBody []b
 			p.degraded[acc.ID] = degradedPrompt{key: promptKey, at: time.Now()}
 			p.mu.Unlock()
 		}
-		return nil, failure
+		return nil, p.recordCreditFailure(account, failure, resp.Header)
 	}
 
 	if !stream {
 		defer func() { _ = resp.Body.Close() }()
 		aggregated, errAggregate := aggregateChatCompletion(resp.Body, credentialSecrets(*cred)...)
 		if errAggregate != nil {
-			return nil, errAggregate
+			return nil, p.recordCreditFailure(account, errAggregate, resp.Header)
 		}
 		response := jsonResponse(aggregated)
 		reverse.CopyCorrelationHeaders(response.Header, resp.Header)
 		return response, nil
 	}
 
-	response := streamResponse(ctx, resp)
+	response, err := p.streamResponse(ctx, resp, account, credentialSecrets(*cred))
+	if err != nil {
+		return nil, err
+	}
 	reverse.CopyCorrelationHeaders(response.Header, resp.Header)
 	return response, nil
 }
@@ -164,7 +172,7 @@ func jsonResponse(body []byte) *http.Response {
 
 // streamResponse pipes a normalized SSE stream. The upstream body is closed by
 // the producer goroutine; closing the returned body stops the producer.
-func streamResponse(ctx context.Context, upstream *http.Response) *http.Response {
+func (p *Provider) streamResponse(ctx context.Context, upstream *http.Response, account creditAccount, secrets []string) (*http.Response, error) {
 	reader, writer := io.Pipe()
 	header := http.Header{}
 	header.Set("Content-Type", "text/event-stream")
@@ -174,22 +182,32 @@ func streamResponse(ctx context.Context, upstream *http.Response) *http.Response
 	// A stalled consumer blocks the producer inside io.Pipe.Write, where a
 	// request-context cancellation cannot reach it. Close the read side on
 	// cancellation so the producer unblocks and releases the upstream body.
-	go func() {
-		<-ctx.Done()
+	stop := context.AfterFunc(ctx, func() {
 		_ = reader.CloseWithError(ctx.Err())
-	}()
+	})
 	go func() {
+		defer stop()
 		defer func() { _ = upstream.Body.Close() }()
-		errStream := streamChatCompletion(ctx, upstream.Body, writer)
-		_ = writer.CloseWithError(errStream)
+		errStream := streamChatCompletion(ctx, upstream.Body, writer, secrets...)
+		_ = writer.CloseWithError(p.recordCreditFailure(account, errStream, upstream.Header))
 	}()
 
+	// Give the gateway a chance to fail over if the first SSE frame is a
+	// credit error. The peek leaves valid data in the response body.
+	buffered := bufio.NewReader(reader)
+	if _, err := buffered.Peek(1); err != nil {
+		_ = reader.Close()
+		return nil, err
+	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Status:     "200 OK",
 		Header:     header,
-		Body:       reader,
-	}
+		Body: struct {
+			io.Reader
+			io.Closer
+		}{buffered, reader},
+	}, nil
 }
 
 // Test probes an account with a short non-stream prompt.

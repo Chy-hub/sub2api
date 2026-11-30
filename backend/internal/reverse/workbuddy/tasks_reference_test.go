@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -218,8 +219,9 @@ func TestWaitGrowthClaimableQueriesBeforeSleeping(t *testing.T) {
 		native, errNative := adapter.Native(acc)
 
 		start := time.Now()
-		got := waitGrowthClaimable(context.Background(), adapter.client(context.Background()), native, "alpha")
+		got, err := waitGrowthClaimable(context.Background(), adapter.client(context.Background()), native, "alpha")
 		require.NoError(t, errNative)
+		require.NoError(t, err)
 		require.True(t, got)
 		require.Equal(t, 1, calls, "a claimable task must be detected on the first query")
 		require.Less(t, time.Since(start), time.Second, "no sleep should happen when the first query succeeds")
@@ -245,8 +247,9 @@ func TestWaitGrowthClaimableQueriesBeforeSleeping(t *testing.T) {
 		adapter := p.tasks(acc)
 		native, errNative := adapter.Native(acc)
 
-		got := waitGrowthClaimable(context.Background(), adapter.client(context.Background()), native, "alpha")
+		got, err := waitGrowthClaimable(context.Background(), adapter.client(context.Background()), native, "alpha")
 		require.NoError(t, errNative)
+		require.NoError(t, err)
 		require.True(t, got, "a task that appears on retry must still be claimed")
 		require.Equal(t, 2, calls)
 	})
@@ -265,11 +268,31 @@ func TestWaitGrowthClaimableQueriesBeforeSleeping(t *testing.T) {
 		adapter := p.tasks(acc)
 		native, errNative := adapter.Native(acc)
 
-		got := waitGrowthClaimable(context.Background(), adapter.client(context.Background()), native, "alpha")
+		got, err := waitGrowthClaimable(context.Background(), adapter.client(context.Background()), native, "alpha")
 		require.NoError(t, errNative)
+		require.NoError(t, err)
 		require.False(t, got)
 		require.Equal(t, 1, calls)
 	})
+}
+
+func TestRunAllTasksStopsAtFirstRateLimit(t *testing.T) {
+	var calls atomic.Int32
+	p := localProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		require.Equal(t, growthTasksPath, r.URL.Path)
+		w.Header().Set("Retry-After", "900")
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+	})
+	account := &reverse.Account{ID: 1, Region: "cn", Credentials: map[string]any{"uid": "u1"}}
+	results := p.RunAllTasks(context.Background(), account)
+	require.EqualValues(t, 1, calls.Load())
+	require.Len(t, results, len(autoActions)+1)
+	require.Equal(t, "error", results[0].Status)
+	require.Equal(t, 15*time.Minute, results[0].RetryAfter)
+	for _, result := range results[1:] {
+		require.Equal(t, "skipped", result.Status)
+	}
 }
 
 func TestInNightWindow(t *testing.T) {

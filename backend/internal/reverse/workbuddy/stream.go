@@ -41,7 +41,7 @@ func writeSSE(writer io.Writer, payload []byte) error {
 
 // streamChatCompletion normalizes an upstream SSE stream into standard
 // chat.completion.chunk events and terminates it with `data: [DONE]`.
-func streamChatCompletion(ctx context.Context, src io.Reader, dst io.Writer) error {
+func streamChatCompletion(ctx context.Context, src io.Reader, dst io.Writer, secrets ...string) error {
 	if src == nil {
 		return errEmptyStream
 	}
@@ -74,9 +74,10 @@ func streamChatCompletion(ctx context.Context, src io.Reader, dst io.Writer) err
 			continue
 		}
 
-		// Error frames are forwarded unchanged: the upstream's own message is
-		// more useful than anything we could reconstruct.
 		if isErrorFrame(payload) {
+			if failure := creditStreamError(payload, secrets...); failure != nil {
+				return failure
+			}
 			sawError = true
 			if errWrite := writeSSE(dst, []byte(payload)); errWrite != nil {
 				return errWrite
@@ -359,6 +360,9 @@ func aggregateChatCompletion(src io.Reader, secrets ...string) ([]byte, error) {
 			continue
 		}
 		if isErrorFrame(payload) {
+			if failure := creditStreamError(payload, secrets...); failure != nil {
+				return nil, failure
+			}
 			return nil, upstreamError(http.StatusBadGateway, payload, nil, secrets...)
 		}
 		validEvents++

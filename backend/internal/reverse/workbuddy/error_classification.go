@@ -22,7 +22,7 @@ import (
 
 // 本供应商使用的错误类别（与 reverse.FailureKind 一一对应）：
 //   - none：表示成功。
-//   - hard_credit：余额耗尽（402 或余额关键词）→ 长冷却到次日。
+//   - hard_credit：余额耗尽（402、业务码或余额关键词）→ 按上游提示冷却。
 //   - soft_rate：限流（429）→ 短冷却，指数退避。
 //   - session_dead：会话失效（12153）→ 禁用，需重新登录。
 //   - not_found：上游偶发 404 → 固定短冷却，不累计熔断。
@@ -75,6 +75,7 @@ const (
 	modelBlockCode = "11102"
 	// channelRejectedCode 是渠道校验失败（非官方客户端）。
 	channelRejectedCode = "11128"
+	creditExhaustedCode = "14018"
 
 	// ModelBlockReason 是（账号, 模型）避让的固定原因串。
 	ModelBlockReason = "11102 model not available"
@@ -149,7 +150,7 @@ func Classify(status int, body string) *reverse.Failure {
 		return &reverse.Failure{Kind: reverse.FailureKindAccountFault, Status: status, Msg: body}
 	}
 	// 4) 429 + 业务码 14018 表示余额真的耗尽。
-	if status == http.StatusTooManyRequests && hasBusinessCode(body, "14018") {
+	if status == http.StatusTooManyRequests && hasBusinessCode(body, creditExhaustedCode) {
 		return &reverse.Failure{Kind: reverse.FailureKindHardCredit, Status: status, Msg: body}
 	}
 	// 5) 普通限流。

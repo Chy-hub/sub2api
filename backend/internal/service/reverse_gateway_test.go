@@ -19,8 +19,8 @@ import (
 )
 
 type reverseFixtureProvider struct {
-	forward      func(context.Context, *reverse.Account, []byte, bool) (*http.Response, error)
-	checkin      *reverse.CheckinResult
+	forward func(context.Context, *reverse.Account, []byte, bool) (*http.Response, error)
+	checkin *reverse.CheckinResult
 	// checkinErrs is consumed one entry per Checkin call; a nil entry means
 	// success. This lets a test express "fails twice, then succeeds".
 	checkinErrs  []error
@@ -31,6 +31,7 @@ type reverseFixtureProvider struct {
 	scheduled    func(context.Context, *reverse.Account, string) (string, error)
 	refreshCalls int
 	allCalls     int
+	allResults   []reverse.AutoTaskResult
 }
 
 func (p *reverseFixtureProvider) Forward(ctx context.Context, acc *reverse.Account, body []byte, stream bool) (*http.Response, error) {
@@ -78,6 +79,9 @@ func (p *reverseFixtureProvider) RunTask(ctx context.Context, acc *reverse.Accou
 }
 func (p *reverseFixtureProvider) RunAllTasks(context.Context, *reverse.Account) []reverse.AutoTaskResult {
 	p.allCalls++
+	if p.allResults != nil {
+		return p.allResults
+	}
 	return []reverse.AutoTaskResult{{Code: "one", Status: "done"}, {Code: "two", Status: "error", Message: "upstream rejected claim"}}
 }
 func (p *reverseFixtureProvider) RunScheduled(ctx context.Context, acc *reverse.Account, kind string) (string, error) {
@@ -95,6 +99,8 @@ type reverseFixtureRepo struct {
 	account  *Account
 	model    string
 	extraErr error
+	cooldown time.Time
+	reason   string
 }
 
 func (r *reverseFixtureRepo) GetByID(context.Context, int64) (*Account, error) {
@@ -119,6 +125,10 @@ func (r *reverseFixtureRepo) UpdateExtra(_ context.Context, _ int64, extra map[s
 }
 func (r *reverseFixtureRepo) SetModelRateLimit(_ context.Context, _ int64, model string, _ time.Time, _ ...string) error {
 	r.model = model
+	return nil
+}
+func (r *reverseFixtureRepo) SetTempUnschedulable(_ context.Context, _ int64, until time.Time, reason string) error {
+	r.cooldown, r.reason = until, reason
 	return nil
 }
 func (r *reverseFixtureRepo) ListByPlatform(_ context.Context, platform string) ([]Account, error) {
@@ -322,6 +332,55 @@ func TestReverseTaskPartialFailurePersistsAndSerializesOperations(t *testing.T) 
 	result, err = g.RunTask(context.Background(), a, ReverseTaskRequest{Action: "run", Code: "task"})
 	require.ErrorContains(t, err, "claim failed")
 	require.False(t, result.Success)
+}
+
+func TestReverseWorkBuddyBatchRateLimitDefersManualAndScheduledRetries(t *testing.T) {
+	g, p, account, repo := newReverseFixture()
+	p.allResults = []reverse.AutoTaskResult{{Code: "one", Status: "error", RetryAfter: 10 * time.Minute}}
+	ctx := context.Background()
+	request := ReverseTaskRequest{Action: "all"}
+	stale := *account
+	stale.Extra = nil
+	now := time.Now()
+	result, err := g.RunTask(ctx, account, request)
+	require.NoError(t, err)
+	require.False(t, result.Success)
+	require.WithinDuration(t, now.Add(10*time.Minute), reverseTaskRateLimitedUntil(repo.account.Extra), time.Second)
+
+	// Exercise the shape the repository reads from its JSONB column.
+	repo.account.Extra[ReverseTasksExtraKey] = map[string]any{"rate_limited_until": result.RateLimitedUntil}
+	retry, err := g.RunTask(ctx, &stale, request)
+	require.NoError(t, err)
+	require.False(t, retry.Success)
+	require.Equal(t, result.RateLimitedUntil, retry.RateLimitedUntil)
+	require.Equal(t, 1, p.allCalls)
+
+	repo.account.Extra[ReverseAutoTasksExtraKey] = true
+	spec := reverse.TaskSpec{Kind: "growth", DefaultHours: []int{now.Hour()}}
+	require.NoError(t, g.runScheduledTask(ctx, account, spec, now))
+	require.NotContains(t, repo.account.Extra, ReverseTaskScheduleExtraKey)
+	require.Equal(t, 1, p.allCalls)
+
+	repo.account.Extra[ReverseTasksExtraKey] = map[string]any{"rate_limited_until": now.Add(-time.Minute).Format(time.RFC3339)}
+	_, err = g.RunTask(ctx, &stale, request)
+	require.NoError(t, err)
+	require.Equal(t, 2, p.allCalls)
+}
+
+func TestWorkBuddyCreditResponseCoolsAccountWithoutDisablingIt(t *testing.T) {
+	_, _, account, repo := newReverseFixture()
+	resp := reverseErrorResponse(&reverse.UpstreamError{
+		StatusCode: http.StatusTooManyRequests,
+		Code:       "14018", Message: "credits exhausted",
+		Kind: string(reverse.FailureKindHardCredit), RetryAfter: 3 * time.Hour,
+	})
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	service := &RateLimitService{accountRepo: repo}
+	require.False(t, service.HandleUpstreamError(context.Background(), account, resp.StatusCode, resp.Header, body))
+	require.WithinDuration(t, time.Now().Add(3*time.Hour), repo.cooldown, time.Second)
+	require.Equal(t, "workbuddy_credits_exhausted", repo.reason)
 }
 
 func TestReverseTasksAreDisabledByDefault(t *testing.T) {

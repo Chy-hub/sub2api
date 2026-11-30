@@ -135,6 +135,8 @@ func TestQuotaNormalizesFreePlanAndAddonBuckets(t *testing.T) {
 		switch r.URL.Path {
 		case "/userinfo":
 			_, _ = io.WriteString(w, `{"id":"u1"}`)
+		case sashUsagePath:
+			_, _ = io.WriteString(w, `{"displayMode":"enterprise","enterpriseUsage":{"openMode":"ORG_MANAGED"}}`)
 		case "/quota":
 			_, _ = io.WriteString(w, `{"userQuota":{"used":0,"total":0,"remaining":0},"addOnQuota":{"used":1,"total":11,"remaining":10}}`)
 		case "/plan":
@@ -145,6 +147,7 @@ func TestQuotaNormalizesFreePlanAndAddonBuckets(t *testing.T) {
 	}))
 	defer server.Close()
 	endpointsGlobal.userinfo = server.URL + "/userinfo"
+	endpointsGlobal.sashBase = server.URL
 	endpointsGlobal.quota = server.URL + "/quota"
 	endpointsGlobal.plan = server.URL + "/plan"
 	result, err := New().(*Provider).Quota(context.Background(), &reverse.Account{ID: 1, Region: "global", Credentials: map[string]any{"access_token": "dt-test-access"}})
@@ -160,7 +163,7 @@ func TestQuotaNormalizesFreePlanAndAddonBuckets(t *testing.T) {
 }
 
 // TestQuotaReadsSharedResourcePackage 覆盖团队账号：套餐席位用尽（3000/3000）
-// 后，真正可用的额度在顶层 orgResourcePackage 中，总额字段叫 cap。
+// 后，真正可用的额度在 orgResourcePackage 中，总额字段叫 cap。
 //
 // 旧实现只读 userQuota / addOnQuota，这个桶从未被解析，账号列表于是一直显示
 // 「已用 3000 / 总计 3000」，而 Qoder CN 控制台里明明还有共享资源包可用。
@@ -171,9 +174,9 @@ func TestQuotaReadsSharedResourcePackage(t *testing.T) {
 		switch r.URL.Path {
 		case "/userinfo":
 			_, _ = io.WriteString(w, `{"id":"u1"}`)
-		case "/quota":
-			_, _ = io.WriteString(w, `{"userQuota":{"used":3000,"total":3000,"remaining":0},`+
-				`"orgResourcePackage":{"used":0,"cap":2000,"remaining":2000,"percentage":0,"available":true}}`)
+		case sashUsagePath:
+			_, _ = io.WriteString(w, `{"displayMode":"qoder","qoderUsage":{"userQuota":{"used":3000,"total":3000},`+
+				`"orgResourcePackage":{"cap":2000,"remaining":1500,"percentage":25,"available":true}}}`)
 		case "/plan":
 			_, _ = io.WriteString(w, `{"plan_tier_name":"Teams"}`)
 		default:
@@ -182,6 +185,7 @@ func TestQuotaReadsSharedResourcePackage(t *testing.T) {
 	}))
 	defer server.Close()
 	endpointsCN.userinfo = server.URL + "/userinfo"
+	endpointsCN.sashBase = server.URL
 	endpointsCN.quota = server.URL + "/quota"
 	endpointsCN.plan = server.URL + "/plan"
 	result, err := New().(*Provider).Quota(context.Background(), &reverse.Account{ID: 1, Region: "cn", Credentials: map[string]any{"access_token": "dt-test-access"}})
@@ -191,17 +195,18 @@ func TestQuotaReadsSharedResourcePackage(t *testing.T) {
 	require.Len(t, result.Groups, 2)
 	require.Equal(t, "共享资源包", result.Groups[0].DisplayName)
 	require.Equal(t, "套餐额度", result.Groups[1].DisplayName)
-	require.InDelta(t, 1.0, result.Groups[0].Buckets[0].RemainingFraction, 0.0001)
-	require.Contains(t, result.Groups[0].Buckets[0].Description, "已用 0 / 总计 2000，剩余 2000")
+	require.InDelta(t, 0.75, result.Groups[0].Buckets[0].RemainingFraction, 0.0001)
+	require.Contains(t, result.Groups[0].Buckets[0].Description, "已用 500 / 总计 2000，剩余 1500")
 	require.Equal(t, "shared_quota_remaining", result.Summary[0].Key)
-	require.Equal(t, 2000.0, result.Summary[0].Value)
+	require.Equal(t, 1500.0, result.Summary[0].Value)
 	metrics := map[string]float64{}
 	for _, metric := range result.Summary {
 		metrics[metric.Key] = metric.Value
 	}
-	require.Equal(t, 2000.0, metrics["shared_quota_remaining"])
+	require.Equal(t, 1500.0, metrics["shared_quota_remaining"])
 	require.Equal(t, 2000.0, metrics["shared_quota_total"])
-	require.Equal(t, 0.0, metrics["shared_quota_used"])
+	require.Equal(t, 500.0, metrics["shared_quota_used"])
+	require.Equal(t, 0.0, metrics["user_quota_remaining"])
 }
 
 // TestQuotaSkipsUnavailableSharedPackage 覆盖过期 / 停用 / 已退还的资源包：

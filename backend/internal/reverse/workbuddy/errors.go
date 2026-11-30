@@ -2,6 +2,7 @@ package workbuddy
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +13,62 @@ import (
 
 // retryAfterCap keeps absurd upstream retry hints from parking an account.
 const retryAfterCap = 2 * time.Hour
+const unknownCreditResetRetry = 30 * time.Minute
+
+type creditAccount struct {
+	id     int64
+	region region
+	uid    string
+}
+
+func (p *Provider) checkCreditCooldown(account creditAccount) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if remaining := time.Until(p.creditCooldowns[account]); remaining > 0 {
+		return &reverse.UpstreamError{
+			StatusCode: http.StatusTooManyRequests,
+			Code:       creditExhaustedCode,
+			Message:    "WorkBuddy credits exhausted; credential is cooling down",
+			RetryAfter: remaining,
+			Kind:       string(reverse.FailureKindHardCredit),
+		}
+	}
+	delete(p.creditCooldowns, account)
+	return nil
+}
+
+func (p *Provider) recordCreditFailure(account creditAccount, err error, header http.Header) error {
+	var failure *reverse.UpstreamError
+	if !errors.As(err, &failure) || failure.Kind != string(reverse.FailureKindHardCredit) {
+		return err
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	until := p.creditCooldowns[account]
+	if !until.After(now) {
+		wait := failure.RetryAfter
+		if wait <= 0 {
+			wait = parseRetryAfter(header, now)
+		}
+		if wait <= 0 {
+			wait = unknownCreditResetRetry
+		}
+		until = now.Add(wait)
+		if p.creditCooldowns == nil {
+			p.creditCooldowns = make(map[creditAccount]time.Time)
+		}
+		p.creditCooldowns[account] = until
+	}
+
+	// The gateway treats 402 as a persistent billing error. A WorkBuddy
+	// credential becomes eligible again once its credits reset.
+	result := *failure
+	result.StatusCode = http.StatusTooManyRequests
+	result.RetryAfter = until.Sub(now)
+	return &result
+}
 
 // upstreamError converts an upstream failure into *reverse.UpstreamError.
 //
@@ -112,9 +169,25 @@ func classifyResponse(out *reverse.UpstreamError, status int, raw string) {
 	case reverse.FailureKindSoftRate:
 		out.StatusCode = http.StatusTooManyRequests
 	}
-	if reset := ParseRateReset(raw); reset.After(time.Now()) && out.RetryAfter == 0 {
-		out.RetryAfter = clampRetryAfter(time.Until(reset))
+	now := time.Now()
+	if reset := ParseRateReset(upstreamMessageText(raw)); reset.After(now) {
+		if classified.Kind == reverse.FailureKindHardCredit {
+			out.RetryAfter = reset.Sub(now)
+		} else if out.RetryAfter == 0 {
+			out.RetryAfter = clampRetryAfter(reset.Sub(now))
+		}
 	}
+}
+
+func creditStreamError(payload string, secrets ...string) *reverse.UpstreamError {
+	if !strings.Contains(payload, creditExhaustedCode) || !hasBusinessCode(payload, creditExhaustedCode) {
+		return nil
+	}
+	failure := upstreamError(http.StatusTooManyRequests, payload, nil, secrets...)
+	if failure.Kind != string(reverse.FailureKindHardCredit) {
+		return nil
+	}
+	return failure
 }
 
 // localizedHint reads the CN/EN display text the 11128 channel-rejection body

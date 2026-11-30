@@ -90,12 +90,13 @@ type TaskRunResult struct {
 }
 
 type AutoTaskResult struct {
-	Code     string `json:"code"`
-	Status   string `json:"status"`
-	Message  string `json:"message"`
-	Credit   int64  `json:"credit"`
-	Energy   int64  `json:"energy"`
-	Progress string `json:"progress,omitempty"`
+	Code       string        `json:"code"`
+	Status     string        `json:"status"`
+	Message    string        `json:"message"`
+	Credit     int64         `json:"credit"`
+	Energy     int64         `json:"energy"`
+	Progress   string        `json:"progress,omitempty"`
+	RetryAfter time.Duration `json:"-"`
 }
 
 type TaskStatusView struct {

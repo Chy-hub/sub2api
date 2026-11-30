@@ -15,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/reverse"
 	"github.com/tidwall/gjson"
 )
 
@@ -372,6 +373,18 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		}
 		s.handle529(ctx, account)
 		return false
+	}
+
+	if statusCode == http.StatusTooManyRequests && IsReverseProvider(account.Platform, "workbuddy") &&
+		gjson.GetBytes(responseBody, "error.type").String() == string(reverse.FailureKindHardCredit) {
+		now := time.Now()
+		if resetAt := parseRetryAfterResetTime(headers, now); resetAt != nil && resetAt.After(now) {
+			const reason = "workbuddy_credits_exhausted"
+			if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, *resetAt, reason); err != nil {
+				slog.Warn("workbuddy_credit_cooldown_failed", "account_id", account.ID, "error", err)
+			}
+			return false
+		}
 	}
 
 	if len(requestedModel) > 0 && s.HandleUpstreamModelNotFound(ctx, account, requestedModel[0], statusCode, responseBody) {

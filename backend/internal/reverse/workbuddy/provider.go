@@ -150,8 +150,9 @@ type Provider struct {
 	// (11102). Keyed by region|model: the routing table is upstream-wide, so a
 	// dead model is dead for every account in the same realm. Expired entries
 	// are dropped lazily on the next listing or cleanup.
-	blockedModels map[string]time.Time
-	clientFactory func(*reverse.Account) *http.Client
+	blockedModels   map[string]time.Time
+	clientFactory   func(*reverse.Account) *http.Client
+	creditCooldowns map[creditAccount]time.Time
 }
 
 type cachedCatalog struct {
@@ -207,6 +208,11 @@ func (p *Provider) client(acc *reverse.Account) *http.Client {
 func (p *Provider) CleanupCaches(now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	for key, until := range p.creditCooldowns {
+		if !until.After(now) {
+			delete(p.creditCooldowns, key)
+		}
+	}
 	for key, entry := range p.catalogs {
 		// Keep a stale catalog while its failure window is still active: that is
 		// the last-good fallback ListModels serves after a failed probe. Evict
