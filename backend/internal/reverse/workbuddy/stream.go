@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/reverse"
 )
 
 // The upstream always answers with OpenAI-shaped SSE (`data: {...}` frames and
@@ -54,7 +56,7 @@ func streamChatCompletion(ctx context.Context, src io.Reader, dst io.Writer, sec
 	seenToolName := map[int]bool{}
 	sawFrame := false
 	sawFinish := false
-	sawError := false
+	sawDone := false
 
 	for scanner.Scan() {
 		if errCtx := ctx.Err(); errCtx != nil {
@@ -68,6 +70,7 @@ func streamChatCompletion(ctx context.Context, src io.Reader, dst io.Writer, sec
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 		if payload == "[DONE]" {
+			sawDone = true
 			break
 		}
 		if payload == "" {
@@ -78,20 +81,12 @@ func streamChatCompletion(ctx context.Context, src io.Reader, dst io.Writer, sec
 			if failure := creditStreamError(payload, secrets...); failure != nil {
 				return failure
 			}
-			sawError = true
-			if errWrite := writeSSE(dst, []byte(payload)); errWrite != nil {
-				return errWrite
-			}
-			continue
+			return upstreamError(http.StatusBadGateway, payload, nil, secrets...)
 		}
 
 		var frame map[string]any
-		if errUnmarshal := json.Unmarshal([]byte(payload), &frame); errUnmarshal != nil {
-			sawFrame = true
-			if errWrite := writeSSE(dst, []byte(payload)); errWrite != nil {
-				return errWrite
-			}
-			continue
+		if errUnmarshal := json.Unmarshal([]byte(payload), &frame); errUnmarshal != nil || frame == nil {
+			return reverse.NewUpstreamError(http.StatusBadGateway, "invalid_stream_frame", "WorkBuddy returned an invalid stream frame")
 		}
 
 		// function.name belongs to the first fragment only; accumulating
@@ -127,17 +122,17 @@ func streamChatCompletion(ctx context.Context, src io.Reader, dst io.Writer, sec
 	if errScan := scanner.Err(); errScan != nil {
 		return fmt.Errorf("workbuddy read upstream stream: %w", errScan)
 	}
-	if !sawFrame && !sawError {
-		// The HTTP response was 2xx but carried no usable events. Surface it as
-		// an SSE error frame because the status has already been committed.
-		errFrame := `{"error":{"message":"upstream stream contained no data","type":"upstream_error"}}`
-		if errWrite := writeSSE(dst, []byte(errFrame)); errWrite != nil {
-			return errWrite
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if sawFrame && !sawFinish && !sawError {
-		// Some upstream paths end without a finish_reason; clients rely on it
-		// to stop waiting for more deltas.
+	if !sawFrame {
+		return reverse.NewUpstreamError(http.StatusBadGateway, "empty_stream", "WorkBuddy upstream stream contained no data")
+	}
+	if !sawDone && !sawFinish {
+		return reverse.NewUpstreamError(http.StatusBadGateway, "truncated_stream", "WorkBuddy upstream stream ended before a terminal frame")
+	}
+	if !sawFinish {
+		// A real [DONE] can close a response that omitted finish_reason.
 		if created == 0 {
 			created = time.Now().Unix()
 		}

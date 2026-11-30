@@ -3,11 +3,16 @@ package service
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 )
 
 type ustcCapacityReadsKey struct{}
-type ustcCapacityReads map[string]USTCCapacity
+type ustcCapacityRead struct {
+	limits   USTCLimits
+	capacity USTCCapacity
+}
+type ustcCapacityReads map[string]ustcCapacityRead
 type ustcPoolDemandKey struct{}
 type ustcAccountReadsKey struct{}
 type ustcAccountRead struct {
@@ -27,7 +32,7 @@ type ustcPoolJob struct {
 	transport              OpenAIUpstreamTransport
 	deadline               time.Time
 	lastError              error
-	done                   bool
+	done                   atomic.Bool
 	result                 chan ustcPoolResult
 }
 type ustcPoolResult struct {
@@ -138,12 +143,12 @@ func (c *ustcPoolCoordinator) run() {
 		dispatchable := jobs[:0]
 		for _, job := range jobs {
 			if err := job.ctx.Err(); err != nil {
-				job.done = true
+				job.done.Store(true)
 				job.result <- ustcPoolResult{err: err}
 				continue
 			}
 			if !job.deadline.IsZero() && !time.Now().Before(job.deadline) {
-				job.done = true
+				job.done.Store(true)
 				job.result <- ustcPoolResult{err: job.lastError}
 				continue
 			}
@@ -160,7 +165,7 @@ func (c *ustcPoolCoordinator) run() {
 				// Every exit either gives up (cancelled, timed out, no capacity
 				// within the wait budget) or now holds capacity of its own.
 				queued--
-				job.done = true
+				job.done.Store(true)
 				job.result <- ustcPoolResult{selection: selection, err: err}
 			}
 			// A pass is not instantaneous: a waiter that was live above can expire
@@ -207,7 +212,7 @@ func (c *ustcPoolCoordinator) run() {
 		c.state.mu.Lock()
 		pending := c.jobs[:0]
 		for _, job := range c.jobs {
-			if !job.done {
+			if !job.done.Load() {
 				pending = append(pending, job)
 			}
 		}
@@ -245,12 +250,12 @@ func (s *OpenAIGatewayService) readOpenAIAccountForRecheck(ctx context.Context, 
 
 func readUSTCCapacity(ctx context.Context, cache USTCCapacityCache, scope string, limits USTCLimits) (USTCCapacity, error) {
 	reads, _ := ctx.Value(ustcCapacityReadsKey{}).(ustcCapacityReads)
-	if value, ok := reads[scope]; ok {
-		return value, nil
+	if value, ok := reads[scope]; ok && (value.limits == limits || value.limits.ObservedAtMS > limits.ObservedAtMS) {
+		return value.capacity, nil
 	}
 	value, err := cache.USTCRead(ctx, scope, limits)
 	if err == nil && reads != nil {
-		reads[scope] = value
+		reads[scope] = ustcCapacityRead{limits: limits, capacity: value}
 	}
 	return value, err
 }

@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/reverse"
 )
 
 const streamFixture = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"glm-5.2","session_id":"secret","choices":[{"index":0,"delta":{"role":"assistant","content":"he"}}]}
@@ -121,33 +124,33 @@ func TestStreamSynthesizesFinish(t *testing.T) {
 	}
 }
 
-// TestStreamPassesErrorFrame verifies error frames are forwarded unchanged and
-// do not get a synthetic finish chunk.
-func TestStreamPassesErrorFrame(t *testing.T) {
+func TestStreamReturnsTypedErrorWithoutForwardingRawFrame(t *testing.T) {
 	upstream := "data: {\"error\":{\"message\":\"request illegal\",\"code\":\"11140\"}}\n\ndata: [DONE]\n\n"
 	var out bytes.Buffer
-	if errStream := streamChatCompletion(context.Background(), strings.NewReader(upstream), &out); errStream != nil {
-		t.Fatal(errStream)
-	}
-	frames := dataFrames(t, out.String())
-	if len(frames) != 2 || !strings.Contains(frames[0], "request illegal") {
-		t.Fatalf("error frame not passed through: %v", frames)
-	}
-	if frames[1] != "[DONE]" {
-		t.Fatalf("last frame = %q", frames[1])
+	var failure *reverse.UpstreamError
+	err := streamChatCompletion(context.Background(), strings.NewReader(upstream), &out)
+	if !errors.As(err, &failure) || failure.Code != "11140" || out.Len() != 0 {
+		t.Fatalf("stream output = %q, error = %v", out.String(), err)
 	}
 }
 
-// TestStreamEmptyEmitsError verifies that a 2xx response with no data events
-// still surfaces an error frame downstream instead of a silent empty stream.
-func TestStreamEmptyEmitsError(t *testing.T) {
-	var out bytes.Buffer
-	if errStream := streamChatCompletion(context.Background(), strings.NewReader("data: [DONE]\n\n"), &out); errStream != nil {
-		t.Fatal(errStream)
-	}
-	frames := dataFrames(t, out.String())
-	if len(frames) != 2 || !strings.Contains(frames[0], "upstream stream contained no data") {
-		t.Fatalf("frames = %v", frames)
+func TestStreamRejectsEmptyMalformedAndTruncatedResponses(t *testing.T) {
+	for _, test := range []struct{ input, code string }{
+		{"data: [DONE]\n\n", "empty_stream"},
+		{"data: incomplete JSON\n\n", "invalid_stream_frame"},
+		{"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n", "truncated_stream"},
+	} {
+		t.Run(test.code, func(t *testing.T) {
+			var out bytes.Buffer
+			var failure *reverse.UpstreamError
+			err := streamChatCompletion(context.Background(), strings.NewReader(test.input), &out)
+			if !errors.As(err, &failure) || failure.Code != test.code {
+				t.Fatalf("unexpected stream error %v", err)
+			}
+			if strings.Contains(out.String(), "[DONE]") || strings.Contains(out.String(), test.input) {
+				t.Fatalf("raw failure or success marker was written: %q", out.String())
+			}
+		})
 	}
 }
 

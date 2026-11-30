@@ -464,7 +464,7 @@
                   :key="idx"
                   :entry="entry"
                   :platform="section.platform"
-                  :model-suggestions="modelSuggestionsFor(section.platform)"
+                  :model-suggestions="modelSuggestionsFor(section.platform, section.group_ids)"
                   @request-model-suggestions="ensurePricingModelCandidates(section.platform, section.group_ids)"
                   enable-time-pricing
                   enable-tier-multipliers
@@ -598,7 +598,7 @@
                       :key="pIdx"
                       :entry="entry"
                       :platform="section.platform"
-                      :model-suggestions="modelSuggestionsFor(section.platform)"
+                      :model-suggestions="modelSuggestionsFor(section.platform, section.group_ids)"
                       @request-model-suggestions="ensurePricingModelCandidates(section.platform, section.group_ids)"
                       @update="rule.pricing.splice(pIdx, 1, $event)"
                       @remove="removeRulePricingEntry(sIdx, ruleIndex, pIdx)"
@@ -921,55 +921,40 @@ function addPricingEntry(sectionIdx: number) {
 
 const syncingPlatform = ref<string | null>(null)
 
-// 定价输入框的可选模型：按平台缓存 LiteLLM 定价目录中的模型名。
+// LiteLLM 目录按平台缓存，反代候选按平台和分组集合缓存。
 const pricingModelCandidates = reactive<Record<string, string[]>>({})
 const pricingModelCandidatesLoading = new Set<string>()
 const EMPTY_MODEL_SUGGESTIONS: string[] = []
 
-function modelSuggestionsFor(platform: GroupPlatform): string[] {
-  return pricingModelCandidates[platform] ?? EMPTY_MODEL_SUGGESTIONS
+function pricingCandidateKey(platform: GroupPlatform, groupIDs: number[]): string {
+  if (supportsPricingModelSync(platform)) return platform
+  return `${platform}:${[...new Set(groupIDs)].sort((a, b) => a - b).join(',')}`
 }
 
-async function ensurePricingModelCandidates(platform: GroupPlatform, groupIDs: number[] = []) {
-  if (platform in pricingModelCandidates) return
-  if (pricingModelCandidatesLoading.has(platform)) return
+function modelSuggestionsFor(platform: GroupPlatform, groupIDs: number[]): string[] {
+  return pricingModelCandidates[pricingCandidateKey(platform, groupIDs)] ?? EMPTY_MODEL_SUGGESTIONS
+}
 
-  // Platforms without a LiteLLM pricing catalog (reverse platforms such as
-  // Qoder/WorkBuddy) expose their models through the group's schedulable
-  // accounts, so fall back to the group allowlist candidates.
-  if (!supportsPricingModelSync(platform)) {
-    const groupID = groupIDs.find(id => id > 0)
-    if (!groupID) return
-    pricingModelCandidatesLoading.add(platform)
-    try {
-      const models = await adminAPI.groups.getModelAllowlistCandidates(groupID, platform)
-      if (models.length) {
-        pricingModelCandidates[platform] = models
-      } else {
-        delete pricingModelCandidates[platform]
-      }
-    } catch {
-      delete pricingModelCandidates[platform]
-    } finally {
-      pricingModelCandidatesLoading.delete(platform)
-    }
-    return
-  }
+async function ensurePricingModelCandidates(platform: GroupPlatform, groupIDs: number[]) {
+  const key = pricingCandidateKey(platform, groupIDs)
+  if (key in pricingModelCandidates || pricingModelCandidatesLoading.has(key)) return
 
-  pricingModelCandidatesLoading.add(platform)
+  const useCatalog = supportsPricingModelSync(platform)
+  const selectedGroups = [...new Set(groupIDs.filter(id => id > 0))]
+  if (!useCatalog && selectedGroups.length === 0) return
+  pricingModelCandidatesLoading.add(key)
   try {
-    const result = await adminAPI.channels.syncPricingModels(platform)
+    const models = useCatalog
+      ? (await adminAPI.channels.syncPricingModels(platform)).models
+      : [...new Set((await Promise.all(selectedGroups.map(id =>
+          adminAPI.groups.getModelAllowlistCandidates(id, platform)
+        ))).flat())].sort()
     // An empty catalog may just mean it is not loaded yet; do not cache it.
-    if (result.models?.length) {
-      pricingModelCandidates[platform] = result.models
-    } else {
-      delete pricingModelCandidates[platform]
-    }
+    if (models?.length) pricingModelCandidates[key] = models
   } catch {
     // Allow a later focus to retry after a transient failure.
-    delete pricingModelCandidates[platform]
   } finally {
-    pricingModelCandidatesLoading.delete(platform)
+    pricingModelCandidatesLoading.delete(key)
   }
 }
 

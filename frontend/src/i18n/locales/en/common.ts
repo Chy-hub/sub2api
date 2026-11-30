@@ -521,6 +521,7 @@ export default {
     },
     verification: {
       not_run: 'Not run',
+      authorized: 'Authorized',
       passed: 'Passed',
       failed: 'Failed',
       unsupported: 'Unsupported'

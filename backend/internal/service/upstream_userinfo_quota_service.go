@@ -570,6 +570,7 @@ func userInfoQuotaSnapshotFromResult(result *UserInfoQuotaResult) map[string]any
 		snapshot[UserInfoQuotaExtraKey(UserInfoExtraSuffixParallel)] = pointerValue(result.MaxParallelRequests)
 		snapshot[UserInfoQuotaExtraKey(UserInfoExtraSuffixTPM)] = pointerValue(result.TPMLimit)
 		snapshot[UserInfoQuotaExtraKey(UserInfoExtraSuffixLimitsKnown)] = true
+		snapshot[UserInfoQuotaExtraKey(UserInfoExtraSuffixLimitsAt)] = updatedAt.Format(time.RFC3339)
 	}
 	return snapshot
 }

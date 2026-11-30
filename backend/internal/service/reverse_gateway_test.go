@@ -8,8 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/reverse"
@@ -101,6 +103,14 @@ type reverseFixtureRepo struct {
 	extraErr error
 	cooldown time.Time
 	reason   string
+}
+
+func (r *reverseFixtureRepo) CompareAndSwapCredentials(_ context.Context, _ int64, expected, creds map[string]any) (bool, error) {
+	if !reflect.DeepEqual(r.account.Credentials, expected) {
+		return false, nil
+	}
+	r.account.Credentials = creds
+	return true, nil
 }
 
 func (r *reverseFixtureRepo) GetByID(context.Context, int64) (*Account, error) {
@@ -244,6 +254,37 @@ func TestReverseRefreshPreservesMachineParametersAndAvoidsStaleRotation(t *testi
 	require.NoError(t, g.refreshAccount(context.Background(), &snapshot))
 	require.Equal(t, 1, p.refreshCalls)
 	require.Equal(t, "new-refresh", repo.account.GetCredential("refresh_token"))
+}
+
+func TestReverseRefreshLeavesNewerLoginCredentialsInPlace(t *testing.T) {
+	gateway, _, account, repo := newReverseFixture()
+	startedWith := *account
+	repo.account.Credentials = map[string]any{"access_token": "new-login", "refresh_token": "new-login-refresh"}
+	got, err := gateway.applyReverseCredentialUpdate(context.Background(), &startedWith,
+		map[string]any{"access_token": "completed-refresh"}, true)
+	require.NoError(t, err)
+	require.Equal(t, "new-login", got.GetCredential("access_token"))
+	require.Equal(t, got.Credentials, repo.account.Credentials)
+}
+
+func TestReverseGatewayPersistsCreditCooldownAfterStreamOutput(t *testing.T) {
+	gateway, provider, account, repo := newReverseFixture()
+	failure := &reverse.UpstreamError{
+		StatusCode: http.StatusTooManyRequests,
+		Kind:       string(reverse.FailureKindHardCredit),
+		RetryAfter: time.Minute,
+	}
+	provider.forward = func(context.Context, *reverse.Account, []byte, bool) (*http.Response, error) {
+		body := io.MultiReader(strings.NewReader("data: {}\n\n"), iotest.ErrReader(failure))
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+	}
+	response, err := gateway.Forward(context.Background(), account, nil, true)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	_, err = io.ReadAll(response.Body)
+	require.ErrorIs(t, err, failure)
+	require.Equal(t, workBuddyCreditCooldownReason, repo.reason)
+	require.True(t, repo.cooldown.After(time.Now()))
 }
 
 // TestReverseCheckinRetriesTransientUpstreamFailures locks why the retry exists:

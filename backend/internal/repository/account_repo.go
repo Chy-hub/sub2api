@@ -865,9 +865,22 @@ func decodeAccountExtraJSON(raw []byte) (any, bool, error) {
 }
 
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
+	_, err := r.updateCredentials(ctx, id, credentials, "")
+	return err
+}
+
+func (r *accountRepository) CompareAndSwapCredentials(ctx context.Context, id int64, expected, credentials map[string]any) (bool, error) {
+	snapshot, err := json.Marshal(normalizeJSONMap(expected))
+	if err != nil {
+		return false, err
+	}
+	return r.updateCredentials(ctx, id, credentials, string(snapshot))
+}
+
+func (r *accountRepository) updateCredentials(ctx context.Context, id int64, credentials map[string]any, expected string) (bool, error) {
 	payload, err := json.Marshal(normalizeJSONMap(credentials))
 	if err != nil {
-		return err
+		return false, err
 	}
 	baseCtx := ctx
 	contextTx := dbent.TxFromContext(ctx)
@@ -879,13 +892,19 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 		var txErr error
 		tx, txErr = r.client.Tx(ctx)
 		if txErr != nil && !errors.Is(txErr, dbent.ErrTxStarted) {
-			return txErr
+			return false, txErr
 		}
 		if tx != nil {
 			defer func() { _ = tx.Rollback() }()
 			ctx = dbent.NewTxContext(ctx, tx)
 			client = tx.Client()
 		}
+	}
+	args := []any{string(payload), id}
+	predicate := ""
+	if expected != "" {
+		predicate = " AND credentials = $3::jsonb"
+		args = append(args, expected)
 	}
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
@@ -956,29 +975,32 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			END,
 			updated_at = NOW()
 		WHERE id = $2 AND deleted_at IS NULL
-	`, string(payload), id)
+	`+predicate, args...)
 	if err != nil {
-		return err
+		return false, err
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if affected == 0 {
-		return service.ErrAccountNotFound
+		if expected != "" {
+			return false, nil
+		}
+		return false, service.ErrAccountNotFound
 	}
 	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
-		return err
+		return false, err
 	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if contextTx == nil {
 		r.syncSchedulerAccountSnapshot(baseCtx, id)
 	}
-	return nil
+	return true, nil
 }
 
 func (r *accountRepository) Delete(ctx context.Context, id int64) error {

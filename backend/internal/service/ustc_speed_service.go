@@ -178,18 +178,19 @@ func (s *USTCSpeedService) Start() {
 	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 	s.refreshSettings(ctx)
 	cancel()
-	// Clear tasks left in "running" by a previous process. Otherwise their
-	// lease blocks manual and scheduled runs until it expires (up to the full
-	// task ttl, which can exceed an hour).
 	cleanupCtx, cleanupCancel := context.WithTimeout(s.ctx, 5*time.Second)
-	if released, err := s.repo.ReleaseOrphanTasks(cleanupCtx); err != nil {
+	s.releaseExpiredTasks(cleanupCtx)
+	cleanupCancel()
+	s.wg.Add(1)
+	go s.schedulerLoop()
+}
+
+func (s *USTCSpeedService) releaseExpiredTasks(ctx context.Context) {
+	if released, err := s.repo.ReleaseOrphanTasks(ctx); err != nil {
 		slog.Warn("ustc_speed_release_orphan_tasks_failed", "error", err)
 	} else if released > 0 {
 		slog.Warn("ustc_speed_released_orphan_tasks", "count", released)
 	}
-	cleanupCancel()
-	s.wg.Add(1)
-	go s.schedulerLoop()
 }
 func (s *USTCSpeedService) Stop() {
 	if s.stopped.Swap(true) {
@@ -203,15 +204,16 @@ func (s *USTCSpeedService) Stop() {
 	s.jobsMu.Unlock()
 	s.wg.Wait()
 }
-func (s *USTCSpeedService) persist(sample USTCSpeedSample) {
+func (s *USTCSpeedService) persist(sample USTCSpeedSample) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := s.repo.InsertSample(ctx, &sample); err != nil {
 		s.dropped.Add(1)
 		slog.Warn("ustc_speed_sample_write_failed", "error", err)
-	} else {
-		s.overviewEpoch.Add(1)
+		return err
 	}
+	s.overviewEpoch.Add(1)
+	return nil
 }
 func (s *USTCSpeedService) refreshSettings(ctx context.Context) {
 	cfg, err := s.repo.GetSettings(ctx)

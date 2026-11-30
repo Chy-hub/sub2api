@@ -27,8 +27,9 @@ type USTCCapacity struct {
 }
 
 type USTCLimits struct {
-	RPM      int // zero means explicitly unlimited, never unknown
-	Parallel int
+	RPM          int // zero means explicitly unlimited, never unknown
+	Parallel     int
+	ObservedAtMS int64 // zero for legacy snapshots without an observation time
 }
 
 type USTCTicket struct {
@@ -105,7 +106,12 @@ func USTCAccountLimits(account *Account) (USTCLimits, bool) {
 	}
 	rpm, rpmKnown := read("rpm_limit")
 	parallel, parallelKnown := read("max_parallel_requests")
-	return USTCLimits{RPM: rpm, Parallel: parallel}, rpmKnown && parallelKnown
+	limits := USTCLimits{RPM: rpm, Parallel: parallel}
+	rawObserved, _ := account.Extra[UserInfoQuotaExtraKey(UserInfoExtraSuffixLimitsAt)].(string)
+	if observed, err := parseUserInfoTime(rawObserved); err == nil && observed.UnixMilli() > 0 {
+		limits.ObservedAtMS = observed.UnixMilli()
+	}
+	return limits, rpmKnown && parallelKnown
 }
 
 type ustcCapacityDisplayScope struct {

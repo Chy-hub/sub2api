@@ -62,7 +62,7 @@ func TestUSTCSelectionReleaseCombinesPendingAndSlotCleanupOnce(t *testing.T) {
 	release()
 	release()
 	require.Equal(t, 1, released)
-	capacity, err := cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{20, 20})
+	capacity, err := cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{RPM: 20, Parallel: 20})
 	require.NoError(t, err)
 	require.Zero(t, capacity.Pending)
 	require.Zero(t, capacity.InFlight)

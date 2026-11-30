@@ -315,6 +315,21 @@ func (p *Provider) ListModelCatalog(ctx context.Context, acc *reverse.Account) (
 	if cached := p.cachedModels(acc); cached != nil {
 		return cached.catalog(), nil
 	}
+	return p.fetchModelCatalog(ctx, acc)
+}
+
+func (p *Provider) ListLiveModels(ctx context.Context, acc *reverse.Account) ([]reverse.Model, error) {
+	if acc == nil {
+		return nil, reverse.NewUpstreamError(http.StatusBadRequest, "missing_account", "qoder account is nil")
+	}
+	catalog, err := p.fetchModelCatalog(ctx, acc)
+	if err != nil {
+		return nil, err
+	}
+	return catalog.Models, nil
+}
+
+func (p *Provider) fetchModelCatalog(ctx context.Context, acc *reverse.Account) (*reverse.ModelCatalog, error) {
 	br, err := p.bridgeFor(ctx, acc)
 	if err != nil {
 		p.invalidateOnAuthError(acc.ID, err)

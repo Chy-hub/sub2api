@@ -169,7 +169,12 @@ func (s *OpenAIGatewayService) reserveUSTC(ctx context.Context, account *Account
 	}
 	ticket, capacity, err := cache.USTCReserve(ctx, USTCKeyScope(account), limits)
 	if reads, ok := ctx.Value(ustcCapacityReadsKey{}).(ustcCapacityReads); ok && err == nil {
-		reads[USTCKeyScope(account)] = capacity
+		scope := USTCKeyScope(account)
+		cachedLimits := reads[scope].limits
+		if cachedLimits.ObservedAtMS <= limits.ObservedAtMS {
+			cachedLimits = limits
+		}
+		reads[scope] = ustcCapacityRead{limits: cachedLimits, capacity: capacity}
 	}
 	if err != nil || ticket == nil {
 		return nil, capacity, err

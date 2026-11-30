@@ -16,7 +16,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
 
@@ -33,6 +32,7 @@ var (
 	ErrAccountSubmissionState    = infraerrors.Conflict("ACCOUNT_SUBMISSION_STATE_INVALID", "account submission is not in a reviewable state")
 	ErrAccountTaskRewardGroup    = infraerrors.BadRequest("ACCOUNT_TASK_REWARD_GROUP_INVALID", "reward group must be an active subscription group")
 	ErrAccountTaskVerifyFailed   = infraerrors.BadRequest("ACCOUNT_TASK_VERIFY_FAILED", "credential verification failed")
+	ErrAccountTaskChanged        = infraerrors.Conflict("ACCOUNT_TASK_CHANGED", "account task changed during submission; please retry")
 )
 
 // AccountDeliveryStatus 表示提交记录状态。
@@ -45,6 +45,7 @@ const (
 // 校验状态。
 const (
 	AccountVerifyNotRun      = "not_run"
+	AccountVerifyAuthorized  = "authorized"
 	AccountVerifyPassed      = "passed"
 	AccountVerifyFailed      = "failed"
 	AccountVerifyUnsupported = "unsupported"
@@ -90,12 +91,21 @@ type AccountSubmission struct {
 	ReviewNote            string
 	RewardSubscriptionID  *int64
 	RewardGrantedAt       *time.Time
+	ReviewConfig          AccountContributionReviewConfig
 	CreatedAt             time.Time
 	UpdatedAt             time.Time
 }
 
+// AccountContributionReviewConfig preserves the terms shown at submission time.
+type AccountContributionReviewConfig struct {
+	TargetGroupIDs []int64 `json:"target_group_ids"`
+	RewardGroupID  int64   `json:"reward_group_id"`
+	RewardDays     int     `json:"reward_days"`
+}
+
 // AccountContributionRepository 持久化任务与提交记录。
 type AccountContributionRepository interface {
+	WithUserTaskLock(ctx context.Context, taskID, userID int64, run func(context.Context) error) error
 	CreateTask(ctx context.Context, task *AccountTask) error
 	UpdateTask(ctx context.Context, task *AccountTask) error
 	GetTaskByID(ctx context.Context, id int64) (*AccountTask, error)
@@ -114,6 +124,7 @@ type AccountContributionRepository interface {
 	CountUserSubmissions(ctx context.Context, taskID, userID int64) (int, error)
 	FindActiveByFingerprint(ctx context.Context, fingerprint string) (*AccountSubmission, error)
 	HasUserReward(ctx context.Context, taskID, userID int64) (bool, error)
+	UnapprovedAccountIDs(ctx context.Context, accountIDs []int64) (map[int64]struct{}, error)
 }
 
 // AccountTaskCreateInput 创建任务输入。
@@ -597,11 +608,6 @@ func (s *AccountContributionService) Submit(ctx context.Context, in *AccountSubm
 		}
 	}
 
-	verifyStatus, verifyErr, modelCount := s.verifyCredential(ctx, task, in)
-	if verifyStatus == AccountVerifyFailed && task.RejectOnVerifyFail {
-		return nil, fmt.Errorf("%w: %s", ErrAccountTaskVerifyFailed, verifyErr)
-	}
-
 	createInput := &CreateAccountInput{
 		Name:                  buildSubmittedAccountName(task, in),
 		Platform:              in.Platform,
@@ -617,7 +623,11 @@ func (s *AccountContributionService) Submit(ctx context.Context, in *AccountSubm
 		// 待审账号必须从创建起就不可调度：先建活跃账号再冻结之间存在窗口。
 		PendingReview: true,
 	}
-	return s.createPendingSubmission(ctx, createInput, &AccountSubmission{
+	verifyStatus, verifyErr, modelCount := s.verifyCredential(ctx, task, createInput)
+	if verifyStatus == AccountVerifyFailed && task.RejectOnVerifyFail {
+		return nil, fmt.Errorf("%w: %s", ErrAccountTaskVerifyFailed, verifyErr)
+	}
+	return s.createPendingSubmission(ctx, task, createInput, &AccountSubmission{
 		TaskID:                task.ID,
 		UserID:                in.UserID,
 		Status:                AccountSubmissionPending,
@@ -629,7 +639,7 @@ func (s *AccountContributionService) Submit(ctx context.Context, in *AccountSubm
 }
 
 // AuthorizedSubmissionInput 是走完授权流程后的提交输入。
-// 凭证已经由 OAuth 兑换或设备授权拿到，不再需要用户填写或再次探测。
+// 凭证已经由 OAuth 兑换或设备授权拿到，不再需要用户填写。
 type AuthorizedSubmissionInput struct {
 	TaskID      int64
 	UserID      int64
@@ -643,9 +653,7 @@ type AuthorizedSubmissionInput struct {
 
 // SubmitAuthorized 登记一次授权完成的提交。
 //
-// 与 Submit 的区别：凭证来源是授权流程本身，有效性已由上游确认，因此跳过
-// 模型列表探测；平台与类型必须与任务一致，其余约束（配额、去重、待审状态）
-// 完全相同。
+// 授权成功和实时模型列表校验是两个不同的结果。
 func (s *AccountContributionService) SubmitAuthorized(ctx context.Context, in *AuthorizedSubmissionInput) (*AccountSubmission, error) {
 	task, err := s.repo.GetTaskByID(ctx, in.TaskID)
 	if err != nil {
@@ -703,39 +711,65 @@ func (s *AccountContributionService) SubmitAuthorized(ctx context.Context, in *A
 		SkipMixedChannelCheck: true,
 		PendingReview:         true,
 	}
-	// 授权流程已经由上游确认了凭证有效，但任务关闭校验时仍应如实记录未校验。
-	verificationStatus := AccountVerifyPassed
-	if !task.VerifyModels {
-		verificationStatus = AccountVerifyNotRun
+	verificationStatus, verifyErr, modelCount := s.verifyCredential(ctx, task, createInput)
+	if verificationStatus == AccountVerifyFailed && task.RejectOnVerifyFail {
+		return nil, fmt.Errorf("%w: %s", ErrAccountTaskVerifyFailed, verifyErr)
 	}
-	return s.createPendingSubmission(ctx, createInput, &AccountSubmission{
+	if verificationStatus == AccountVerifyNotRun {
+		verificationStatus = AccountVerifyAuthorized
+	}
+	return s.createPendingSubmission(ctx, task, createInput, &AccountSubmission{
 		TaskID:                task.ID,
 		UserID:                in.UserID,
 		Status:                AccountSubmissionPending,
 		VerificationStatus:    verificationStatus,
+		VerificationError:     verifyErr,
+		ModelCount:            modelCount,
 		CredentialFingerprint: fingerprint,
 	})
 }
 
-// createPendingSubmission 建立待审账号并登记提交记录；提交记录失败时回收账号。
 func (s *AccountContributionService) createPendingSubmission(
 	ctx context.Context,
+	task *AccountTask,
 	createInput *CreateAccountInput,
 	sub *AccountSubmission,
 ) (*AccountSubmission, error) {
-	account, err := s.adminService.CreateAccount(ctx, createInput)
-	if err != nil {
-		return nil, err
-	}
-	sub.AccountID = account.ID
-
-	if err := s.repo.CreateSubmission(ctx, sub); err != nil {
-		// 提交记录没写成功，账号就成了没有任何归属的孤儿（且带着用户凭证）。
-		// 并发提交撞上指纹唯一索引时就会走到这里，必须回收。
-		if cleanupErr := s.discardSubmittedAccount(ctx, account.ID); cleanupErr != nil {
-			logger.LegacyPrintf("service.account_contribution",
-				"discard orphan submission account failed: account=%d err=%v", account.ID, cleanupErr)
+	err := s.repo.WithUserTaskLock(ctx, sub.TaskID, sub.UserID, func(txCtx context.Context) error {
+		current, err := s.repo.GetTaskByID(txCtx, sub.TaskID)
+		if err != nil {
+			return err
 		}
+		if current == nil || !current.Enabled {
+			return ErrAccountTaskDisabled
+		}
+		if !current.UpdatedAt.Equal(task.UpdatedAt) {
+			return ErrAccountTaskChanged
+		}
+		count, err := s.repo.CountUserSubmissions(txCtx, sub.TaskID, sub.UserID)
+		if err != nil {
+			return err
+		}
+		if count >= current.MaxPerUser {
+			return ErrAccountTaskQuotaExceeded
+		}
+		account, err := s.adminService.CreateAccount(txCtx, createInput)
+		if err != nil {
+			return err
+		}
+		sub.AccountID = account.ID
+		sub.ReviewConfig = AccountContributionReviewConfig{
+			TargetGroupIDs: slices.Clone(current.TargetGroupIDs),
+			RewardGroupID:  current.RewardGroupID,
+			RewardDays:     current.RewardDays,
+		}
+		if err := s.repo.CreateSubmission(txCtx, sub); err != nil {
+			return err
+		}
+		s.publishContributionAccountAfterCommit(txCtx, account.ID, false)
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return sub, nil
@@ -751,17 +785,6 @@ func buildSubmittedAccountNameFor(task *AccountTask, name string) string {
 		trimmed = string(runes[:accountTaskMaxNameRunes])
 	}
 	return trimmed
-}
-
-// discardSubmittedAccount 回收未成功建立提交记录的账号：先清空凭证再软删。
-func (s *AccountContributionService) discardSubmittedAccount(ctx context.Context, accountID int64) error {
-	if updater, ok := any(s.accountRepo).(accountCredentialsUpdater); ok {
-		if err := updater.UpdateCredentials(ctx, accountID, map[string]any{}); err != nil {
-			logger.LegacyPrintf("service.account_contribution",
-				"clear orphan credentials failed: account=%d err=%v", accountID, err)
-		}
-	}
-	return s.adminService.DeleteAccount(ctx, accountID)
 }
 
 func buildSubmittedAccountName(task *AccountTask, in *AccountSubmissionCreateInput) string {
@@ -843,7 +866,7 @@ func collectCredentialBaseURLHosts(credentials map[string]any) []string {
 
 // verifyCredential 用临时账号拉取一次上游模型列表，验证凭证可用。
 // 账号未入库时不走 token 刷新路径，因此 OAuth 凭证必须自带未过期的 access_token。
-func (s *AccountContributionService) verifyCredential(ctx context.Context, task *AccountTask, in *AccountSubmissionCreateInput) (string, string, int) {
+func (s *AccountContributionService) verifyCredential(ctx context.Context, task *AccountTask, in *CreateAccountInput) (string, string, int) {
 	if !task.VerifyModels {
 		return AccountVerifyNotRun, "", 0
 	}
@@ -851,7 +874,7 @@ func (s *AccountContributionService) verifyCredential(ctx context.Context, task 
 		Platform:    in.Platform,
 		Type:        in.Type,
 		Credentials: in.Credentials,
-		Extra:       map[string]any{},
+		Extra:       shallowCopyMap(in.Extra),
 		Status:      StatusActive,
 	}
 	if s.testService == nil {
@@ -864,7 +887,15 @@ func (s *AccountContributionService) verifyCredential(ctx context.Context, task 
 	probeCtx, cancel := context.WithTimeout(probeCtx, accountContributionProbeTimeout)
 	defer cancel()
 
-	models, err := s.testService.FetchUpstreamSupportedModels(probeCtx, probe)
+	var count int
+	var err error
+	if probe.IsReverse() {
+		models, probeErr := s.testService.reverseGateway.ListLiveModels(probeCtx, probe)
+		count, err = len(models), probeErr
+	} else {
+		models, probeErr := s.testService.FetchUpstreamSupportedModels(probeCtx, probe)
+		count, err = len(models), probeErr
+	}
 	if err != nil {
 		msg := err.Error()
 		if safe, ok := err.(interface{ SafeMessage() string }); ok {
@@ -872,10 +903,10 @@ func (s *AccountContributionService) verifyCredential(ctx context.Context, task 
 		}
 		return AccountVerifyFailed, msg, 0
 	}
-	if len(models) == 0 {
+	if count == 0 {
 		return AccountVerifyFailed, "upstream returned no models", 0
 	}
-	return AccountVerifyPassed, "", len(models)
+	return AccountVerifyPassed, "", count
 }
 
 // validateSubmissionCredentials 按账号类型检查必需凭证字段。
@@ -932,105 +963,101 @@ type ApproveInput struct {
 	GrantReward  bool
 }
 
-// Approve 审核通过：激活账号、绑定分组、发放一次性奖励。
-//
-// 顺序：先激活账号（可重试），再发奖励，最后用带状态条件的更新原子落库。
-// 激活失败时提交仍是 pending，管理员可以重试；奖励服务按 (user, group) 幂等，
-// 所以最后一步即使并发失败或落库失败，重试也不会发出第二份订阅。
+// Approve activates the account and records any reward in the review transaction.
 func (s *AccountContributionService) Approve(ctx context.Context, in *ApproveInput) (*AccountSubmission, error) {
-	sub, err := s.repo.GetSubmissionByID(ctx, in.SubmissionID)
-	if err != nil {
-		return nil, err
-	}
-	if sub == nil {
-		return nil, ErrAccountSubmissionNotFound
-	}
-	if sub.Status != AccountSubmissionPending {
-		return nil, ErrAccountSubmissionState
-	}
-	// 任务可能已被软删除，但它的待审提交仍需要能走完审核（账号已按任务配置建好）。
-	// 用 including-deleted 读取，避免删除任务后这些提交永远卡在 pending。
-	task, err := s.repo.GetTaskByIDIncludingDeleted(ctx, sub.TaskID)
-	if err != nil {
-		return nil, err
-	}
-	if task == nil {
-		return nil, ErrAccountTaskNotFound
-	}
-
-	// 1) 激活账号并绑定分组。任一步失败都保持 pending，允许重试。
-	if _, err := s.adminService.SetAccountSchedulable(ctx, sub.AccountID, true); err != nil {
-		return nil, err
-	}
-	if _, err := s.adminService.UpdateAccount(ctx, sub.AccountID, &UpdateAccountInput{Status: StatusActive}); err != nil {
-		return nil, err
-	}
-	if len(task.TargetGroupIDs) > 0 {
-		groupIDs := append([]int64(nil), task.TargetGroupIDs...)
-		if _, err := s.adminService.UpdateAccount(ctx, sub.AccountID, &UpdateAccountInput{
-			GroupIDs:              &groupIDs,
-			SkipMixedChannelCheck: true,
-		}); err != nil {
-			return nil, err
+	return s.reviewSubmission(ctx, in.SubmissionID, func(txCtx context.Context, sub *AccountSubmission) error {
+		account, err := s.accountRepo.GetByID(txCtx, sub.AccountID)
+		if err != nil {
+			return err
 		}
-	}
-
-	// 2) 组装审核结果。真正的状态迁移在最后一步用条件更新完成。
-	now := time.Now().UTC()
-	sub.Status = AccountSubmissionApproved
-	sub.ReviewedBy = &in.ReviewerID
-	sub.ReviewedAt = &now
-	sub.ReviewNote = in.Note
-
-	// 3) 发奖励。失败只记录，不回滚审核结果。
-	if in.GrantReward && sub.RewardGrantedAt == nil {
-		granted, grantErr := s.grantReward(ctx, task, sub, in.ReviewerID)
-		if grantErr != nil {
-			logger.LegacyPrintf("service.account_contribution",
-				"grant reward failed: submission=%d user=%d task=%d err=%v",
-				sub.ID, sub.UserID, task.ID, grantErr)
-		} else if granted != nil {
-			sub.RewardSubscriptionID = &granted.ID
-			sub.RewardGrantedAt = &now
+		groups := sub.ReviewConfig.TargetGroupIDs
+		accountUpdate := &UpdateAccountInput{Status: StatusActive, SkipMixedChannelCheck: true}
+		if len(groups) > 0 {
+			if err := s.validateTargetGroups(txCtx, account.Platform, groups); err != nil {
+				return err
+			}
+			accountUpdate.GroupIDs = &groups
 		}
-	}
+		if _, err := s.adminService.UpdateAccount(txCtx, sub.AccountID, accountUpdate); err != nil {
+			return err
+		}
+		if _, err := s.adminService.SetAccountSchedulable(txCtx, sub.AccountID, len(groups) > 0); err != nil {
+			return err
+		}
 
-	// 4) 原子落审核结果：只有仍处于 pending 的那次请求能成功。
-	// 并发审核时后到的请求在这里失败，不会覆盖先到的结果。
-	updated, err := s.repo.UpdateSubmissionIfStatus(ctx, sub, AccountSubmissionPending)
-	if err != nil {
-		return nil, err
-	}
-	if !updated {
-		return nil, ErrAccountSubmissionState
-	}
-	return sub, nil
-}
-
-// grantReward 发放一次性订阅奖励；已有奖励记录时返回 nil。
-func (s *AccountContributionService) grantReward(ctx context.Context, task *AccountTask, sub *AccountSubmission, reviewerID int64) (*UserSubscription, error) {
-	if s.subscriptionSvc == nil {
-		return nil, errors.New("subscription service is not configured")
-	}
-	has, err := s.repo.HasUserReward(ctx, task.ID, sub.UserID)
-	if err != nil {
-		return nil, err
-	}
-	if has {
-		return nil, nil
-	}
-	return s.subscriptionSvc.AssignSubscription(ctx, &AssignSubscriptionInput{
-		UserID:       sub.UserID,
-		GroupID:      task.RewardGroupID,
-		ValidityDays: task.RewardDays,
-		AssignedBy:   reviewerID,
-		Notes:        fmt.Sprintf("account contribution reward (task %d, submission %d)", task.ID, sub.ID),
+		now := time.Now().UTC()
+		if in.GrantReward && sub.RewardGrantedAt == nil {
+			granted, err := s.grantReward(txCtx, sub, in.ReviewerID)
+			if err != nil {
+				return fmt.Errorf("grant contribution reward: %w", err)
+			}
+			if granted != nil {
+				sub.RewardSubscriptionID = &granted.ID
+				sub.RewardGrantedAt = &now
+			}
+		}
+		sub.Status = AccountSubmissionApproved
+		sub.ReviewedBy = &in.ReviewerID
+		sub.ReviewedAt = &now
+		sub.ReviewNote = in.Note
+		return nil
 	})
 }
 
-// Reject 审核拒绝：软删账号并清空凭证。
+// grantReward issues at most one reward per task and user under the same lock
+// as the review. A rollback leaves both the subscription and reward record unchanged.
+func (s *AccountContributionService) grantReward(ctx context.Context, sub *AccountSubmission, reviewerID int64) (*UserSubscription, error) {
+	if s.subscriptionSvc == nil {
+		return nil, errors.New("subscription service is not configured")
+	}
+	has, err := s.repo.HasUserReward(ctx, sub.TaskID, sub.UserID)
+	if err != nil || has {
+		return nil, err
+	}
+	reward := sub.ReviewConfig
+	if err := s.validateRewardGroup(ctx, reward.RewardGroupID); err != nil {
+		return nil, err
+	}
+	granted, _, err := s.subscriptionSvc.assignOrExtendSubscriptionTerm(ctx, &AssignSubscriptionInput{
+		UserID:       sub.UserID,
+		GroupID:      reward.RewardGroupID,
+		ValidityDays: reward.RewardDays,
+		AssignedBy:   reviewerID,
+		Notes:        fmt.Sprintf("account contribution reward (task %d, submission %d)", sub.TaskID, sub.ID),
+	}, true, subscriptionTermContribution)
+	if err != nil {
+		return nil, err
+	}
+	AfterAccountCommit(ctx, func(context.Context) {
+		s.subscriptionSvc.maybeInvalidateAssignmentCaches(sub.UserID, reward.RewardGroupID, false)
+	})
+	return granted, nil
+}
+
+// Reject clears the credentials and soft-deletes the account in the review transaction.
 func (s *AccountContributionService) Reject(ctx context.Context, submissionID, reviewerID int64, note string) (*AccountSubmission, error) {
-	sub, err := s.repo.GetSubmissionByID(ctx, submissionID)
+	return s.reviewSubmission(ctx, submissionID, func(txCtx context.Context, sub *AccountSubmission) error {
+		updater, ok := s.accountRepo.(accountCredentialsUpdater)
+		if !ok {
+			return errors.New("account repository cannot clear credentials")
+		}
+		if err := updater.UpdateCredentials(txCtx, sub.AccountID, map[string]any{}); err != nil {
+			return fmt.Errorf("clear rejected credentials: %w", err)
+		}
+		if err := s.adminService.DeleteAccount(txCtx, sub.AccountID); err != nil {
+			return fmt.Errorf("delete rejected account: %w", err)
+		}
+		now := time.Now().UTC()
+		sub.Status = AccountSubmissionRejected
+		sub.ReviewedBy = &reviewerID
+		sub.ReviewedAt = &now
+		sub.ReviewNote = note
+		return nil
+	})
+}
+
+func (s *AccountContributionService) reviewSubmission(ctx context.Context, id int64, review func(context.Context, *AccountSubmission) error) (*AccountSubmission, error) {
+	sub, err := s.repo.GetSubmissionByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1040,33 +1067,56 @@ func (s *AccountContributionService) Reject(ctx context.Context, submissionID, r
 	if sub.Status != AccountSubmissionPending {
 		return nil, ErrAccountSubmissionState
 	}
-	// 拒绝流程：先清空凭证，再软删账号。
-	// 清凭证必须走 accountRepo.UpdateCredentials 直写——UpdateAccount 对敏感键
-	// 采用"incoming 没提供就保留"的合并语义（给前端脱敏编辑用的），走它清不掉。
-	// 账号删除是软删（SoftDeleteMixin 拦截 DELETE 改写成 deleted_at），因此
-	// account_submissions.account_id 的外键不会失效。
-	if updater, ok := any(s.accountRepo).(accountCredentialsUpdater); ok {
-		if err := updater.UpdateCredentials(ctx, sub.AccountID, map[string]any{}); err != nil {
-			return nil, fmt.Errorf("clear rejected credentials: %w", err)
+	err = s.repo.WithUserTaskLock(ctx, sub.TaskID, sub.UserID, func(txCtx context.Context) error {
+		current, err := s.repo.GetSubmissionByID(txCtx, id)
+		if err != nil {
+			return err
 		}
-	}
-	if err := s.adminService.DeleteAccount(ctx, sub.AccountID); err != nil {
-		return nil, fmt.Errorf("delete rejected account: %w", err)
-	}
-
-	now := time.Now().UTC()
-	sub.Status = AccountSubmissionRejected
-	sub.ReviewedBy = &reviewerID
-	sub.ReviewedAt = &now
-	sub.ReviewNote = note
-	updated, err := s.repo.UpdateSubmissionIfStatus(ctx, sub, AccountSubmissionPending)
+		if current == nil || current.Status != AccountSubmissionPending {
+			return ErrAccountSubmissionState
+		}
+		// An older instance in a rolling upgrade can still create submissions
+		// without a snapshot after the migration has backfilled existing rows.
+		if current.ReviewConfig.RewardGroupID == 0 {
+			task, err := s.repo.GetTaskByIDIncludingDeleted(txCtx, current.TaskID)
+			if err != nil {
+				return err
+			}
+			if task == nil {
+				return ErrAccountTaskNotFound
+			}
+			current.ReviewConfig = AccountContributionReviewConfig{
+				TargetGroupIDs: task.TargetGroupIDs, RewardGroupID: task.RewardGroupID, RewardDays: task.RewardDays,
+			}
+		}
+		if err := review(txCtx, current); err != nil {
+			return err
+		}
+		updated, err := s.repo.UpdateSubmissionIfStatus(txCtx, current, AccountSubmissionPending)
+		if err != nil {
+			return err
+		}
+		if !updated {
+			return ErrAccountSubmissionState
+		}
+		s.publishContributionAccountAfterCommit(txCtx, current.AccountID, current.Status == AccountSubmissionRejected)
+		sub = current
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if !updated {
-		return nil, ErrAccountSubmissionState
-	}
 	return sub, nil
+}
+
+func (s *AccountContributionService) publishContributionAccountAfterCommit(ctx context.Context, id int64, deleted bool) {
+	if publisher, ok := s.accountRepo.(interface {
+		ScopedAdminCommitted(context.Context, int64, bool)
+	}); ok {
+		AfterAccountCommit(ctx, func(commitCtx context.Context) {
+			publisher.ScopedAdminCommitted(commitCtx, id, deleted)
+		})
+	}
 }
 
 // ---------- 工具函数 ----------

@@ -16,9 +16,9 @@ func TestUSTCMetadataLimitsAreAutomaticAndDistinguishNullFromUnknown(t *testing.
 		known          bool
 		limits         USTCLimits
 	}{
-		{"finite", `"rpm_limit":20,"max_parallel_requests":20,"tpm_limit":null`, true, USTCLimits{20, 20}},
+		{"finite", `"rpm_limit":20,"max_parallel_requests":20,"tpm_limit":null`, true, USTCLimits{RPM: 20, Parallel: 20}},
 		{"explicit-unlimited", `"rpm_limit":null,"max_parallel_requests":null,"tpm_limit":null`, true, USTCLimits{}},
-		{"partial-unlimited", `"rpm_limit":20,"max_parallel_requests":null`, true, USTCLimits{20, 0}},
+		{"partial-unlimited", `"rpm_limit":20,"max_parallel_requests":null`, true, USTCLimits{RPM: 20, Parallel: 0}},
 		{"missing-parallel", `"rpm_limit":20`, false, USTCLimits{}},
 		{"zero", `"rpm_limit":0,"max_parallel_requests":20`, false, USTCLimits{}},
 		{"negative", `"rpm_limit":-1,"max_parallel_requests":20`, false, USTCLimits{}},
@@ -38,7 +38,9 @@ func TestUSTCMetadataLimitsAreAutomaticAndDistinguishNullFromUnknown(t *testing.
 			limits, known := USTCAccountLimits(account)
 			require.Equal(t, tc.known, known)
 			if known {
-				require.Equal(t, tc.limits, limits)
+				require.Equal(t, tc.limits.RPM, limits.RPM)
+				require.Equal(t, tc.limits.Parallel, limits.Parallel)
+				require.Equal(t, result.FetchedAt*1000, limits.ObservedAtMS)
 			}
 		})
 	}
@@ -59,16 +61,18 @@ func TestUSTCMetadataFailuresKeepLastValidLimits(t *testing.T) {
 			upstream.status = map[string]int{"/key/info": tc.status}
 			account := userInfoQuotaTestAccount()
 			account.Platform = PlatformOpenAI
+			lastLimits := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 			account.Extra = map[string]any{
 				UserInfoQuotaExtraKey(UserInfoExtraSuffixLimitsKnown): true,
 				UserInfoQuotaExtraKey(UserInfoExtraSuffixRPM):         20,
 				UserInfoQuotaExtraKey(UserInfoExtraSuffixParallel):    20,
-				UserInfoQuotaExtraKey(UserInfoExtraSuffixUpdated):     time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+				UserInfoQuotaExtraKey(UserInfoExtraSuffixUpdated):     lastLimits.Format(time.RFC3339),
+				UserInfoQuotaExtraKey(UserInfoExtraSuffixLimitsAt):    lastLimits.Format(time.RFC3339),
 			}
 			refreshed, _ := svc.RefreshForScheduling(context.Background(), account)
 			limits, known := USTCAccountLimits(refreshed)
 			require.True(t, known)
-			require.Equal(t, USTCLimits{20, 20}, limits)
+			require.Equal(t, USTCLimits{RPM: 20, Parallel: 20, ObservedAtMS: lastLimits.UnixMilli()}, limits)
 		})
 	}
 }
@@ -95,7 +99,9 @@ func TestUSTCAdmissionFetchesLimitsEvenWhenOldBudgetSnapshotIsFresh(t *testing.T
 	require.NotNil(t, ready)
 	limits, known := USTCAccountLimits(ready)
 	require.True(t, known)
-	require.Equal(t, USTCLimits{20, 20}, limits)
+	require.Equal(t, 20, limits.RPM)
+	require.Equal(t, 20, limits.Parallel)
+	require.Positive(t, limits.ObservedAtMS)
 	require.Equal(t, 20, ready.Concurrency)
 	// Admission uses a copy; the old scheduler projection is never mutated.
 	_, known = USTCAccountLimits(account)

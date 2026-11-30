@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"math"
 	"sort"
 	"time"
 )
@@ -189,10 +190,7 @@ func (s *OpenAIGatewayService) selectBalancedDefaultUSTCAccount(
 			sort.SliceStable(ustc, func(i, j int) bool {
 				a, b := capacities[ustc[i].ID], capacities[ustc[j].ID]
 				left, right := remaining[ustc[i].ID], remaining[ustc[j].ID]
-				// A key without usable windows carries no ordering signal; let the
-				// live capacity/rotation tie-break decide instead of treating missing
-				// data as an empty budget.
-				if len(left) > 0 && len(right) > 0 {
+				if len(windowOrder) > 0 {
 					if trusted[ustc[i].ID] != trusted[ustc[j].ID] {
 						return trusted[ustc[i].ID]
 					}
@@ -347,10 +345,8 @@ func ustcCapacityRatio(capacity USTCCapacity) float64 {
 }
 
 const (
-	// ustcQuotaRemainingEpsilon absorbs float parsing noise: two observations of
-	// the same shared window can differ in the last bits without representing a
-	// real imbalance.
-	ustcQuotaRemainingEpsilon = 1e-9
+	// Round every score to the same resolution so ties remain transitive.
+	ustcQuotaRemainingScale = 1e9
 	// ustcQuotaRemainingTrustedAge only guards against a probe that has been
 	// failing for a long time. A shorter limit would disable ordering exactly
 	// when traffic is sparse enough that every snapshot looks old; windows that
@@ -387,9 +383,8 @@ func ustcQuotaRemainingWindows(account *Account, now time.Time) ([]ustcQuotaRema
 		if window.Scope == UserInfoWindowScopeUser {
 			continue
 		}
-		// !(Limit > 0) also rejects 0, negative and NaN windows, which cannot
-		// express a comparable budget.
-		if !window.UsedKnown || !(window.Limit > 0) {
+		amount := window.Limit - window.WindowSpend
+		if !window.UsedKnown || !(window.Limit > 0) || math.IsInf(window.Limit, 0) || math.IsNaN(amount) || math.IsInf(amount, 0) {
 			continue
 		}
 		if window.ResetAt != "" {
@@ -406,7 +401,7 @@ func ustcQuotaRemainingWindows(account *Account, now time.Time) ([]ustcQuotaRema
 		remaining = append(remaining, ustcQuotaRemaining{
 			key:       window.Duration,
 			limit:     window.Limit,
-			remaining: window.Limit - window.WindowSpend,
+			remaining: amount,
 		})
 	}
 	if len(remaining) == 0 {
@@ -416,14 +411,14 @@ func ustcQuotaRemainingWindows(account *Account, now time.Time) ([]ustcQuotaRema
 	return remaining, userInfoQuotaExtraAgeWithin(account.Extra, now, ustcQuotaRemainingTrustedAge)
 }
 
-// ustcQuotaWindowOrder ranks window durations by how tight the pool's remaining
-// fraction is: the window closest to exhaustion decides first, and windows that
-// still have plenty of headroom only break ties. Ordering by duration instead
-// would let an almost-idle 3h window hide a nearly exhausted 12h/24h window.
+// ustcQuotaWindowOrder uses only windows reported by every candidate. All
+// comparisons then use the same tightest-first window order.
 func ustcQuotaWindowOrder(accounts ...[]ustcQuotaRemaining) []string {
 	tightest := make(map[string]float64)
+	counts := make(map[string]int)
 	for _, windows := range accounts {
 		for _, window := range windows {
+			counts[window.key]++
 			fraction := window.remaining / window.limit
 			if current, ok := tightest[window.key]; !ok || fraction < current {
 				tightest[window.key] = fraction
@@ -432,7 +427,9 @@ func ustcQuotaWindowOrder(accounts ...[]ustcQuotaRemaining) []string {
 	}
 	order := make([]string, 0, len(tightest))
 	for key := range tightest {
-		order = append(order, key)
+		if counts[key] == len(accounts) {
+			order = append(order, key)
+		}
 	}
 	sort.Slice(order, func(i, j int) bool {
 		if tightest[order[i]] != tightest[order[j]] {
@@ -443,11 +440,8 @@ func ustcQuotaWindowOrder(accounts ...[]ustcQuotaRemaining) []string {
 	return order
 }
 
-// compareUSTCQuotaRemaining compares absolute remaining quota on the windows
-// both keys report, in the pool's tightest-first order. Windows present on only
-// one side are skipped: missing data is not an empty budget. A zero result
-// means nothing comparable separates the keys, so the caller falls back to live
-// capacity and rotation.
+// compareUSTCQuotaRemaining compares absolute remaining quota on the pool's
+// common windows, in tightest-first order.
 func compareUSTCQuotaRemaining(a, b []ustcQuotaRemaining, order []string) int {
 	if len(a) == 0 || len(b) == 0 {
 		return 0
@@ -466,10 +460,12 @@ func compareUSTCQuotaRemaining(a, b []ustcQuotaRemaining, order []string) int {
 		if !lok || !rok {
 			continue
 		}
-		if l > r+ustcQuotaRemainingEpsilon {
+		l = math.Round(l * ustcQuotaRemainingScale)
+		r = math.Round(r * ustcQuotaRemainingScale)
+		if l > r {
 			return -1
 		}
-		if l < r-ustcQuotaRemainingEpsilon {
+		if l < r {
 			return 1
 		}
 	}

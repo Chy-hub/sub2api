@@ -6,7 +6,7 @@
 import { apiClient } from './client'
 
 export type AccountSubmissionStatus = 'pending' | 'approved' | 'rejected'
-export type AccountVerificationStatus = 'not_run' | 'passed' | 'failed' | 'unsupported'
+export type AccountVerificationStatus = 'not_run' | 'authorized' | 'passed' | 'failed' | 'unsupported'
 
 /** 面向用户的公开任务视图，不含内部分组与优先级配置 */
 export interface AccountTask {

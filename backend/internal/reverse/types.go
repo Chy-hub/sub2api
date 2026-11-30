@@ -236,6 +236,12 @@ type ModelCatalogProvider interface {
 	ListModelCatalog(ctx context.Context, acc *Account) (*ModelCatalog, error)
 }
 
+// LiveModelProvider verifies the credential against a fresh authenticated
+// catalogue request. Cached and built-in models are only suitable for listing.
+type LiveModelProvider interface {
+	ListLiveModels(ctx context.Context, acc *Account) ([]Model, error)
+}
+
 // UpstreamError is an upstream HTTP failure that should be surfaced to the
 // client with a status code instead of being treated as a transport failure.
 type UpstreamError struct {

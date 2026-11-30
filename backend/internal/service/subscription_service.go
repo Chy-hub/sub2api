@@ -219,6 +219,18 @@ func (s *SubscriptionService) AssignOrExtendSubscription(ctx context.Context, in
 }
 
 func (s *SubscriptionService) assignOrExtendSubscription(ctx context.Context, input *AssignSubscriptionInput, deferCacheInvalidation bool) (*UserSubscription, bool, error) {
+	return s.assignOrExtendSubscriptionTerm(ctx, input, deferCacheInvalidation, subscriptionTermRenewal)
+}
+
+type subscriptionTermMode int
+
+const (
+	subscriptionTermRenewal subscriptionTermMode = iota
+	subscriptionTermAssignment
+	subscriptionTermContribution
+)
+
+func (s *SubscriptionService) assignOrExtendSubscriptionTerm(ctx context.Context, input *AssignSubscriptionInput, deferCacheInvalidation bool, mode subscriptionTermMode) (*UserSubscription, bool, error) {
 	// 检查分组是否存在且为订阅类型
 	group, err := s.groupRepo.GetByID(ctx, input.GroupID)
 	if err != nil {
@@ -245,7 +257,7 @@ func (s *SubscriptionService) assignOrExtendSubscription(ctx context.Context, in
 
 	// 已有订阅，执行续期（在事务中完成所有更新）
 	if existingSub != nil {
-		if err := s.updateExistingSubscriptionTerm(ctx, existingSub.ID, validityDays, input.Notes, false); err != nil {
+		if err := s.updateExistingSubscriptionTerm(ctx, existingSub.ID, validityDays, input.Notes, mode); err != nil {
 			return nil, false, err
 		}
 
@@ -292,14 +304,16 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 	subscriptionID int64,
 	validityDays int,
 	notes string,
-	assignmentSemantics bool,
+	mode subscriptionTermMode,
 ) error {
 	return s.withSubscriptionUpdateTx(ctx, func(txCtx context.Context) error {
 		existingSub, err := s.userSubRepo.GetByIDForUpdate(txCtx, subscriptionID)
 		if err != nil {
 			return fmt.Errorf("lock subscription for renewal: %w", err)
 		}
-		if assignmentSemantics && existingSub.Status == SubscriptionStatusSuspended {
+		suspended := existingSub.Status == SubscriptionStatusSuspended
+		assignmentSemantics := mode == subscriptionTermAssignment
+		if assignmentSemantics && suspended {
 			return nil
 		}
 
@@ -325,6 +339,9 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 
 		if isExpired {
 			renewed := renewedSubscriptionTerm(existingSub, notes, now, newExpiresAt)
+			if suspended && mode == subscriptionTermContribution {
+				renewed.Status = SubscriptionStatusSuspended
+			}
 			if err := s.userSubRepo.Update(txCtx, renewed); err != nil {
 				return fmt.Errorf("renew expired subscription: %w", err)
 			}
@@ -337,7 +354,7 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 		}
 
 		// 如果订阅被暂停，恢复为 active 状态
-		if existingSub.Status != SubscriptionStatusActive {
+		if existingSub.Status != SubscriptionStatusActive && !(suspended && mode == subscriptionTermContribution) {
 			if err := s.userSubRepo.UpdateStatus(txCtx, existingSub.ID, SubscriptionStatusActive); err != nil {
 				return fmt.Errorf("update subscription status: %w", err)
 			}
@@ -527,7 +544,7 @@ func (s *SubscriptionService) assignSubscriptionWithReuse(ctx context.Context, i
 		if sub.Status == SubscriptionStatusExpired ||
 			(sub.Status != SubscriptionStatusSuspended && !sub.ExpiresAt.After(now)) {
 			validityDays := normalizeAssignValidityDays(input.ValidityDays)
-			if err := s.updateExistingSubscriptionTerm(ctx, sub.ID, validityDays, input.Notes, true); err != nil {
+			if err := s.updateExistingSubscriptionTerm(ctx, sub.ID, validityDays, input.Notes, subscriptionTermAssignment); err != nil {
 				return nil, false, err
 			}
 			s.maybeInvalidateAssignmentCaches(input.UserID, input.GroupID, false)

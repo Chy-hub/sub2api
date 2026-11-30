@@ -21,7 +21,7 @@
         <Select
           v-model="groupId"
           :options="groupOptions"
-          :disabled="submitting || subscriptionGroups.length === 0"
+          :disabled="submitting || result !== null || subscriptionGroups.length === 0"
           :placeholder="t('admin.users.bulkAssign.selectGroup')"
         >
           <template #selected="{ option }">
@@ -58,7 +58,7 @@
           min="1"
           max="36500"
           step="1"
-          :disabled="submitting"
+          :disabled="submitting || result !== null"
           class="input"
           data-test="validity-days"
         />
@@ -153,6 +153,8 @@ interface GroupOption {
 }
 
 interface BulkAssignSummary {
+  groupId: number
+  days: number
   success: number
   created: number
   reused: number
@@ -239,15 +241,15 @@ const handleClose = () => {
   emit('close')
 }
 
-const submitIds = async (ids: number[]) => {
-  const targetGroupId = groupId.value
-  const days = validityDays.value
-  if (ids.length === 0 || targetGroupId === null) return
+const submitIds = async (ids: number[], targetGroupId: number, days: number) => {
+  if (ids.length === 0 || submitting.value) return
 
   submitting.value = true
   progress.processed = 0
   progress.total = ids.length
   const summary: BulkAssignSummary = {
+    groupId: targetGroupId,
+    days,
     success: 0,
     created: 0,
     reused: 0,
@@ -277,8 +279,8 @@ const submitIds = async (ids: number[]) => {
         }
         progress.processed += chunk.length
       } catch (error) {
-        // A failed request leaves the rest of this batch and all later batches untouched.
-        // Mark them as failed so the retry action resubmits them.
+        // The current batch can have committed before its response was lost.
+        // Retry it with the same parameters so existing assignments are reused.
         summary.failed += ids.length - offset
         summary.failedIds.push(...ids.slice(offset))
         appStore.showError(
@@ -305,13 +307,13 @@ const handleSubmit = () => {
     })
   )
   if (!confirmed) return
-  void submitIds([...props.selectedIds])
+  void submitIds([...props.selectedIds], groupId.value, validityDays.value)
 }
 
 const retryFailed = () => {
-  const failedIds = result.value?.failedIds ?? []
-  if (failedIds.length === 0) return
+  const previous = result.value
+  if (!previous || previous.failedIds.length === 0) return
   result.value = null
-  void submitIds([...failedIds])
+  void submitIds(previous.failedIds, previous.groupId, previous.days)
 }
 </script>

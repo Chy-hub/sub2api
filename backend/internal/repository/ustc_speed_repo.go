@@ -497,7 +497,7 @@ func (r *ustcSpeedRepository) Models(ctx context.Context) ([]string, error) {
 	return out, rows.Err()
 }
 
-const ustcSpeedTaskColumns = "id,revision,config,enabled,next_run_at,last_run_at,last_status,created_at,updated_at,progress,lease_until,lease_revision"
+const ustcSpeedTaskColumns = "id,revision,config,enabled,next_run_at,last_run_at,last_status,created_at,updated_at,progress,lease_until,lease_revision,COALESCE(lease_owner,'')"
 
 func scanUSTCSpeedTask(row ustcSpeedScanner) (service.USTCSpeedTask, error) {
 	task := service.DefaultUSTCSpeedTask()
@@ -510,7 +510,8 @@ func scanUSTCSpeedTask(row ustcSpeedScanner) (service.USTCSpeedTask, error) {
 	var progress []byte
 	var leaseUntil *time.Time
 	var leaseRevision *int64
-	err := row.Scan(&id, &revision, &raw, &enabled, &next, &last, &status, &created, &updated, &progress, &leaseUntil, &leaseRevision)
+	var leaseOwner string
+	err := row.Scan(&id, &revision, &raw, &enabled, &next, &last, &status, &created, &updated, &progress, &leaseUntil, &leaseRevision, &leaseOwner)
 	if err != nil {
 		return task, err
 	}
@@ -526,6 +527,7 @@ func scanUSTCSpeedTask(row ustcSpeedScanner) (service.USTCSpeedTask, error) {
 	task.CreatedAt = created
 	task.UpdatedAt = updated
 	task.Progress, task.LeaseUntil, task.LeaseRevision = nil, leaseUntil, leaseRevision
+	task.LeaseOwner = leaseOwner
 	if len(progress) > 0 {
 		if err = json.Unmarshal(progress, &task.Progress); err != nil {
 			return task, err
@@ -594,17 +596,17 @@ func (r *ustcSpeedRepository) DeleteTask(ctx context.Context, id int64) error {
 	}
 	return nil
 }
-// ReleaseOrphanTasks clears leases left behind by a killed process. Without
-// this, a restarted service waits for the full lease ttl (up to ~76 minutes
-// for a 20-model task) before the task can run again.
+
+// ReleaseOrphanTasks reclaims expired heartbeat leases across instances.
 func (r *ustcSpeedRepository) ReleaseOrphanTasks(ctx context.Context) (int64, error) {
 	result, err := r.db.ExecContext(ctx, `UPDATE ustc_speed_tasks
 SET lease_owner=NULL, lease_until=NULL, lease_revision=NULL, lease_schedule=NULL,
     last_status='cancelled',
-    last_detail='interrupted: service restarted while the task was running',
-    progress=jsonb_set(COALESCE(progress,'{}'::jsonb), '{state}', '"cancelled"', true),
+    config=jsonb_set(config,'{last_detail}','"task lease expired"'::jsonb,true),
+    progress=COALESCE(progress,'{}'::jsonb)||jsonb_build_object(
+        'state','cancelled','reason','lease_expired','active','[]'::jsonb,'updated_at',NOW(),'finished_at',NOW()),
     updated_at=NOW()
-WHERE last_status='running'`)
+WHERE last_status='running' AND (lease_until IS NULL OR lease_until<=NOW())`)
 	if err != nil {
 		return 0, err
 	}
@@ -636,7 +638,9 @@ func (r *ustcSpeedRepository) UpdateTaskProgress(ctx context.Context, id int64, 
 	if err != nil {
 		return err
 	}
-	_, err = r.db.ExecContext(ctx, `UPDATE ustc_speed_tasks SET progress=$3 WHERE id=$1 AND lease_owner=$2`, id, owner, raw)
+	_, err = r.db.ExecContext(ctx, `UPDATE ustc_speed_tasks
+		SET progress=$3,lease_until=GREATEST(lease_until,NOW()+$4*INTERVAL '1 second')
+		WHERE id=$1 AND lease_owner=$2 AND lease_until>NOW()`, id, owner, raw, service.USTCSpeedTaskLease.Seconds())
 	return err
 }
 func (r *ustcSpeedRepository) AcquireKey(ctx context.Context, scope, owner string, ttl time.Duration, maximum int) (bool, error) {

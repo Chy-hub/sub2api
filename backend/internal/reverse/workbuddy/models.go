@@ -147,6 +147,18 @@ func (p *Provider) ListModels(ctx context.Context, acc *reverse.Account) ([]reve
 	return catalog.Models, nil
 }
 
+func (p *Provider) ListLiveModels(ctx context.Context, acc *reverse.Account) ([]reverse.Model, error) {
+	if acc == nil {
+		return nil, errors.New("workbuddy: account is required")
+	}
+	cred := newCredential(acc)
+	models, _, skipped, err := p.fetchCatalog(ctx, acc, cred)
+	if err != nil {
+		return nil, err
+	}
+	return p.filterBlockedModels(cred.region, &reverse.ModelCatalog{Models: models, Skipped: skipped}).Models, nil
+}
+
 // ListModelCatalog implements reverse.ModelCatalogProvider: the listing plus
 // the evidence of what the probes returned and which entries were dropped.
 //

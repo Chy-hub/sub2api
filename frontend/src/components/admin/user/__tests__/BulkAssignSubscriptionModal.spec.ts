@@ -201,6 +201,7 @@ describe('BulkAssignSubscriptionModal', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('user 7: boom')
+    expect(wrapper.get('[data-test="validity-days"]').attributes('disabled')).toBeDefined()
     const retry = wrapper.get('[data-test="retry-failed"]')
     expect(retry.text()).toContain('admin.users.bulkAssign.retry')
 
@@ -209,6 +210,7 @@ describe('BulkAssignSubscriptionModal', () => {
 
     expect(bulkAssign).toHaveBeenCalledTimes(2)
     expect(bulkAssign.mock.calls[1][0].user_ids).toEqual([7])
+    expect(bulkAssign.mock.calls[1][0]).toMatchObject({ group_id: 7, validity_days: 30 })
     expect(wrapper.emitted('success')).toHaveLength(2)
   })
 

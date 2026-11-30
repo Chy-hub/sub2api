@@ -1,13 +1,11 @@
 import type { AdminUsageLog } from '@/types'
-import { isImageUsage } from '@/utils/billingMode'
 
 export type SpeedRecord = Pick<AdminUsageLog, 'output_tokens' | 'stream' | 'duration_ms' | 'first_token_ms' | 'image_count' | 'image_output_tokens' | 'billing_mode' | 'inbound_endpoint' | 'upstream_endpoint'>
 
 // Keep this exclusion identical to ustcSpeedUsageExclusions in the backend so
 // the usage table and the speed analysis agree on which rows can have a TPS.
 function isSpeedExcluded(row: SpeedRecord): boolean {
-  if (isImageUsage(row)) return true
-  if ((row.image_output_tokens ?? 0) > 0) return true
+  if ((row.image_count ?? 0) !== 0 || (row.image_output_tokens ?? 0) !== 0) return true
   const endpoint = row.upstream_endpoint ?? row.inbound_endpoint ?? ''
   return /\/(images|videos|embeddings)(\/|$)/.test(endpoint)
 }

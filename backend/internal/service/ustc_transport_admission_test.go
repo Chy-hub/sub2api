@@ -31,7 +31,7 @@ func TestUSTCPoolRefreshKeepsWebSocketTransportRequirement(t *testing.T) {
 			require.NotNil(t, selection)
 			defer selection.ReleaseFunc()
 			require.Equal(t, int64(2), selection.Account.ID, "pool supplementation must not restore an account with WS disabled")
-			capacity, err := cache.USTCRead(context.Background(), USTCKeyScope(&base.accounts[0]), USTCLimits{20, 20})
+			capacity, err := cache.USTCRead(context.Background(), USTCKeyScope(&base.accounts[0]), USTCLimits{RPM: 20, Parallel: 20})
 			require.NoError(t, err)
 			require.Zero(t, capacity.Pending)
 		})

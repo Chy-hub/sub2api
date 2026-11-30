@@ -45,6 +45,22 @@ func localProvider(t *testing.T, handler http.HandlerFunc) *Provider {
 	return p
 }
 
+func TestLiveCatalogVerificationRejectsFallbackModels(t *testing.T) {
+	p := localProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "catalog unavailable", http.StatusServiceUnavailable)
+	})
+	account := &reverse.Account{
+		ID: 1, Region: "cn", Credentials: map[string]any{"access_token": "fixture"},
+	}
+	ctx := context.Background()
+	models, err := p.ListModels(ctx, account)
+	require.NoError(t, err)
+	require.NotEmpty(t, models)
+	live, err := p.ListLiveModels(ctx, account)
+	require.Error(t, err)
+	require.Empty(t, live)
+}
+
 func TestCreditCooldownAcrossModels(t *testing.T) {
 	for _, test := range []struct {
 		name       string

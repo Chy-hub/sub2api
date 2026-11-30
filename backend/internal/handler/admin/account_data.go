@@ -32,7 +32,8 @@ type DataPayload struct {
 	Accounts   []DataAccount `json:"accounts"`
 	// SkippedShadows 记录导出时被排除的 spark 影子账号数量(见 ExportData)。仅作可见性提示,
 	// 导入侧忽略该字段;omitempty 保持向后兼容。
-	SkippedShadows int `json:"skipped_shadows,omitempty"`
+	SkippedShadows    int `json:"skipped_shadows,omitempty"`
+	SkippedUnapproved int `json:"skipped_unapproved,omitempty"`
 }
 
 type DataProxy struct {
@@ -117,10 +118,27 @@ func (h *AccountHandler) ExportData(c *gin.Context) {
 	// status,管理员可单独调)随之不进备份,还原后需在重建的影子上重新调优;前端按 skipped_shadows
 	// 提示用户(外审第5轮发现、第6轮裁决:保持排除 + 警告,不做完整往返)。
 	skippedShadows := 0
+	skippedUnapproved := 0
+	var unapproved map[int64]struct{}
+	if h.contributionRepo != nil {
+		ids := make([]int64, 0, len(accounts))
+		for _, account := range accounts {
+			ids = append(ids, account.ID)
+		}
+		unapproved, err = h.contributionRepo.UnapprovedAccountIDs(ctx, ids)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
 	exportable := make([]service.Account, 0, len(accounts))
 	for i := range accounts {
 		if accounts[i].IsCredentialShadow() {
 			skippedShadows++
+			continue
+		}
+		if _, found := unapproved[accounts[i].ID]; found {
+			skippedUnapproved++
 			continue
 		}
 		exportable = append(exportable, accounts[i])
@@ -216,10 +234,11 @@ func (h *AccountHandler) ExportData(c *gin.Context) {
 	}
 
 	payload := DataPayload{
-		ExportedAt:     time.Now().UTC().Format(time.RFC3339),
-		Proxies:        dataProxies,
-		Accounts:       dataAccounts,
-		SkippedShadows: skippedShadows,
+		ExportedAt:        time.Now().UTC().Format(time.RFC3339),
+		Proxies:           dataProxies,
+		Accounts:          dataAccounts,
+		SkippedShadows:    skippedShadows,
+		SkippedUnapproved: skippedUnapproved,
 	}
 
 	response.Success(c, payload)

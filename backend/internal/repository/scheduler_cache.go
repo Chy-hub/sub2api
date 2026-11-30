@@ -1711,6 +1711,7 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		service.UserInfoQuotaExtraKey(service.UserInfoExtraSuffixParallel),
 		service.UserInfoQuotaExtraKey(service.UserInfoExtraSuffixTPM),
 		service.UserInfoQuotaExtraKey(service.UserInfoExtraSuffixLimitsKnown),
+		service.UserInfoQuotaExtraKey(service.UserInfoExtraSuffixLimitsAt),
 		"max_sessions",
 		"session_idle_timeout_minutes",
 		"openai_oauth_responses_websockets_v2_enabled",

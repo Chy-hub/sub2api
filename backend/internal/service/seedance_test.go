@@ -59,7 +59,7 @@ func TestUSTCSeedanceForwardingCommitsSharedAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "seedance:task-ustc", result.ResponseID)
 	require.Len(t, upstream.requests, 1)
-	capacity, err := cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{20, 20})
+	capacity, err := cache.USTCRead(context.Background(), USTCKeyScope(&account), USTCLimits{RPM: 20, Parallel: 20})
 	require.NoError(t, err)
 	require.Equal(t, 1, capacity.Used, "the native media path must not leave an unsent reservation")
 	require.Zero(t, capacity.Pending)
