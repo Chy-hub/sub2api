@@ -39,7 +39,7 @@ describe('Reverse account configuration', () => {
     expect(wrapper.props('modelValue')).toMatchObject({ access_token: 'dt-account', refresh_token: 'drt-account', machine_token: 'machine-a', machine_type: 'type-a', desktop_version: '0.5.0' })
     expect(wrapper.emitted('login-reset')).toHaveLength(2)
     expect(wrapper.get('details textarea').element.value).toBe('')
-    expect(wrapper.find('[aria-label="admin.accounts.reverse.sanitizeFingerprints"]').exists()).toBe(false)
+    expect(wrapper.get('[aria-label="admin.accounts.reverse.sanitizeFingerprints"]').attributes('aria-checked')).toBe('true')
     wrapper.unmount()
   })
 

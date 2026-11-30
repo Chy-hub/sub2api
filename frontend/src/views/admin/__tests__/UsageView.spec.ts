@@ -921,8 +921,8 @@ describe('admin UsageView Excel export', () => {
 		const row = sheetAddAoa.mock.calls[0][1][0]
 		expect(row[headers.indexOf('admin.ustcSpeed.samples.generationTps')]).toBe(2.5)
 		expect(row[headers.indexOf('admin.ustcSpeed.samples.overallTps')]).toBe(2)
-		expect(row[4]).toBe("'=1+1")
-		expect(row[1]).toBe("'@untrusted")
+		expect(row[headers.indexOf('Requested model')]).toBe("'=1+1")
+		expect(row[headers.indexOf('User')]).toBe("'@untrusted")
 		wrapper.unmount()
 	})
 })

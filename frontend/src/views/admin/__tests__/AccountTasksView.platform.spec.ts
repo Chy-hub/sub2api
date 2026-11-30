@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 
 import AccountTasksView from '../AccountTasksView.vue'
+
+enableAutoUnmount(afterEach)
 
 const { listAccountTasks, listPendingSubmissions, createAccountTask, showError, showSuccess } =
   vi.hoisted(() => ({
