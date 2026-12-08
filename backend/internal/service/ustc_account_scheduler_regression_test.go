@@ -49,7 +49,7 @@ func TestUSTCQuotaHydrationKeepsNewestSnapshot(t *testing.T) {
 			hydrated.Extra = map[string]any{"upstream_userinfo_updated_at": tc.hydratedAt, "upstream_userinfo_spend": 10.0,
 				"upstream_userinfo_windows": []UserInfoBudgetWindow{{Limit: 10, WindowSpend: 10, UsedKnown: true}}, "base_rpm": 20}
 			svc.schedulerSnapshot = &SchedulerSnapshotService{cache: &openAISnapshotCacheStub{accountsByID: map[int64]*Account{1: &hydrated}}}
-			result, err := svc.hydrateSelectedAccount(context.Background(), &selected)
+			result, err := svc.hydrateSelectedAccount(context.Background(), nil, &selected)
 			require.NoError(t, err)
 			wantSpend := 10.0
 			if tc.wantSelected {

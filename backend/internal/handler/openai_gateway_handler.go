@@ -1006,7 +1006,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			// 与计费 QuotaPlatform 都跟随实际平台，不写回 c.Request。
 			forwardCtx := c.Request.Context()
 			if isPoolAttempt {
-				forwardCtx = attemptPolicy.AttemptCtx
+				forwardCtx = service.ContextWithUSTCAdmission(attemptPolicy.AttemptCtx, selection)
 			}
 			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
@@ -1684,7 +1684,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			// 计费 QuotaPlatform 跟随实际平台，不写回 c.Request。
 			forwardCtx := c.Request.Context()
 			if isPoolAttemptMsg {
-				forwardCtx = attemptPolicyMsg.AttemptCtx
+				forwardCtx = service.ContextWithUSTCAdmission(attemptPolicyMsg.AttemptCtx, selection)
 			}
 			return h.gatewayService.ForwardAsAnthropic(forwardCtx, c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
@@ -3610,9 +3610,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		if service.IsUSTCCapacityAccount(account) {
 			accountMaxConcurrency = account.Concurrency
 		}
-		admissionCtx = service.ContextWithUSTCAdmission(admissionCtx, selection)
-		// 准入完成：门和首轮票据并入连接 ctx，bridge 不重复预占。
-		ctx = admissionCtx
+		// 转发使用当前账号的 attempt ctx，首轮 bridge 复用选号时预留的票据。
+		ctx = service.ContextWithUSTCAdmission(admissionCtx, selection)
+		wsAttemptCtx = service.ContextWithUSTCAdmission(wsAttemptCtx, selection)
 		c.Request = c.Request.WithContext(ctx)
 		if wsDecision := checkSelectedAccountModeration(c, account.ID); wsDecision != nil && !wsDecision.AllowNextStage {
 			selection.ReleaseWithUSTCAdmission(accountReleaseFunc)()
