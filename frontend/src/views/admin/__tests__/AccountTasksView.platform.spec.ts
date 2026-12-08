@@ -28,7 +28,7 @@ vi.mock('@/api/admin/accountTasks', () => ({
 vi.mock('@/api/admin/groups', () => ({
   default: {
     getAllIncludingInactive: vi.fn().mockResolvedValue([
-      { id: 9, name: 'Pro 订阅', platform: 'composite', subscription_type: 'subscription' }
+      { id: 9, name: 'Pro 订阅', platform: 'composite', subscription_type: 'subscription', status: 'active' }
     ])
   }
 }))
@@ -86,7 +86,7 @@ function visibleTypes(wrapper: ReturnType<typeof mountView>): string[] {
   return wrapper
     .findAll('input[type="checkbox"]')
     .map((input) => input.element as HTMLInputElement)
-    .filter((el) => el.value === 'apikey' || el.value === 'reverse')
+    .filter((el) => ['apikey', 'reverse', 'oauth', 'upstream'].includes(el.value))
     .map((el) => el.value)
 }
 
@@ -143,5 +143,15 @@ describe('AccountTasksView platform adaptation', () => {
         account_types: ['reverse']
       })
     )
+  })
+
+  it('offers only API Key for Ollama Cloud', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await openCreate(wrapper)
+
+    await wrapper.find('select').setValue('ollama_cloud')
+    await nextTick()
+    expect(visibleTypes(wrapper)).toEqual(['apikey'])
   })
 })

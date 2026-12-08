@@ -221,10 +221,10 @@ func TestSubmitRejectsDuplicateCredential(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// 同一份凭证换个用户提交也要拒绝，防止一人一份 key 反复刷奖励。
+	// 同一个 Key 即使提交时附带不同的连接配置，也只对应一个凭证。
 	_, err = svc.Submit(context.Background(), &AccountSubmissionCreateInput{
 		TaskID: task.ID, UserID: 8, Platform: PlatformOpenAI,
-		Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-same"},
+		Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-same", "base_url": "https://api.example.com"},
 	})
 	require.ErrorIs(t, err, ErrAccountSubmissionExists)
 }
@@ -303,7 +303,8 @@ func TestApproveWithoutTargetGroupsLeavesAccountUngrouped(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, call := range admin.updates {
-		require.Nil(t, call.input.GroupIDs, "未配置目标分组时不应写分组")
+		require.NotNil(t, call.input.GroupIDs)
+		require.Empty(t, *call.input.GroupIDs, "未配置目标分组时清空账号的分组")
 	}
 	require.Len(t, admin.schedulables, 1)
 	require.False(t, admin.schedulables[0].schedulable)
@@ -374,6 +375,24 @@ func TestSubmitRecordsVerificationNotRunWhenDisabled(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, AccountVerifyNotRun, sub.VerificationStatus)
+}
+
+func TestSubmitRecordsUnsupportedModelVerification(t *testing.T) {
+	svc, _ := newContributionServiceForTest(&contributionAdminStub{})
+	svc.testService = &AccountTestService{httpUpstream: &httpUpstreamRecorder{}}
+	task := seedTask(t, svc, func(in *AccountTaskCreateInput) {
+		in.Platform = PlatformAnthropic
+		in.AccountTypes = []string{AccountTypeBedrock}
+		in.VerifyModels = true
+	})
+
+	sub, err := svc.Submit(context.Background(), &AccountSubmissionCreateInput{
+		TaskID: task.ID, UserID: 7, Platform: task.Platform, Type: AccountTypeBedrock,
+		Credentials: map[string]any{"auth_mode": "apikey", "api_key": "fixture-key"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, AccountSubmissionPending, sub.Status)
+	require.Equal(t, AccountVerifyUnsupported, sub.VerificationStatus)
 }
 
 func TestSubmitRejectsCredentialWithoutSecret(t *testing.T) {
@@ -507,14 +526,20 @@ func TestCreateTaskRejectsBaseURLForOAuthAccount(t *testing.T) {
 }
 
 func TestValidateSubmissionCredentials(t *testing.T) {
-	require.NoError(t, validateSubmissionCredentials(AccountTypeAPIKey, map[string]any{"api_key": "sk"}))
-	require.Error(t, validateSubmissionCredentials(AccountTypeAPIKey, map[string]any{}))
-	require.NoError(t, validateSubmissionCredentials(AccountTypeReverse, map[string]any{"access_token": "at"}))
-	require.Error(t, validateSubmissionCredentials(AccountTypeReverse, map[string]any{}))
-	require.NoError(t, validateSubmissionCredentials(AccountTypeServiceAccount, map[string]any{"service_account_json": "{}"}))
-	require.Error(t, validateSubmissionCredentials(AccountTypeServiceAccount, map[string]any{}))
-	require.NoError(t, validateSubmissionCredentials(AccountTypeBedrock, map[string]any{
+	require.NoError(t, validateSubmissionCredentials(PlatformOpenAI, AccountTypeAPIKey, map[string]any{"api_key": "sk"}))
+	require.Error(t, validateSubmissionCredentials(PlatformOpenAI, AccountTypeAPIKey, map[string]any{"access_token": "at"}))
+	require.NoError(t, validateSubmissionCredentials(PlatformQoderCN, AccountTypeReverse, map[string]any{"access_token": "at"}))
+	require.Error(t, validateSubmissionCredentials(PlatformQoderCN, AccountTypeReverse, map[string]any{}))
+	require.NoError(t, validateSubmissionCredentials(PlatformGemini, AccountTypeServiceAccount, map[string]any{
+		"service_account_json": `{"project_id":"test","client_email":"test@example.com","private_key":"fixture"}`,
+	}))
+	require.Error(t, validateSubmissionCredentials(PlatformGemini, AccountTypeServiceAccount, map[string]any{"service_account_json": "{}"}))
+	require.NoError(t, validateSubmissionCredentials(PlatformGemini, AccountTypeServiceAccount, map[string]any{"auth_mode": "apikey", "api_key": "test"}))
+	require.Error(t, validateSubmissionCredentials(PlatformAnthropic, AccountTypeServiceAccount, map[string]any{"auth_mode": "apikey", "api_key": "test"}))
+	require.NoError(t, validateSubmissionCredentials(PlatformAnthropic, AccountTypeBedrock, map[string]any{
 		"aws_access_key_id": "id", "aws_secret_access_key": "secret",
 	}))
-	require.Error(t, validateSubmissionCredentials(AccountTypeBedrock, map[string]any{"aws_access_key_id": "id"}))
+	require.Error(t, validateSubmissionCredentials(PlatformAnthropic, AccountTypeBedrock, map[string]any{
+		"auth_mode": "apikey", "aws_access_key_id": "id", "aws_secret_access_key": "secret",
+	}))
 }

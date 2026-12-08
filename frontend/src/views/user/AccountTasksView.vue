@@ -91,6 +91,9 @@
                   </dd>
                 </div>
               </dl>
+              <p v-if="task.max_per_user > 1" class="mt-1.5 text-xs text-gray-500 dark:text-dark-400">
+                {{ t('accountTasks.rewardOnce') }}
+              </p>
 
               <div class="mt-4 flex justify-end">
                 <button
@@ -177,7 +180,7 @@
 
         <div v-if="(activeTask?.account_types.length || 0) > 1">
           <label class="input-label">{{ t('accountTasks.fieldType') }}</label>
-          <select v-model="form.type" class="input">
+          <select v-model="form.type" class="input" :disabled="submitting">
             <option v-for="type in activeTask?.account_types || []" :key="type" :value="type">
               {{ type }}
             </option>
@@ -263,7 +266,7 @@
             <button
               type="button"
               class="btn btn-primary btn-sm"
-              :disabled="authBusy"
+              :disabled="authBusy || submitting"
               @click="startAuth"
             >
               {{ authURL ? t('accountTasks.restartAuth') : t('accountTasks.startAuth') }}
@@ -320,7 +323,7 @@
           <button type="button" class="btn btn-secondary" :disabled="submitting" @click="closeSubmit">
             {{ t('common.cancel') }}
           </button>
-          <button type="submit" class="btn btn-primary" :disabled="submitting">
+          <button type="submit" class="btn btn-primary" :disabled="submitting || authBusy">
             <Icon v-if="submitting" name="refresh" size="sm" class="mr-1 animate-spin" />
             {{ t('accountTasks.confirmSubmit') }}
           </button>
@@ -331,7 +334,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -498,7 +501,10 @@ function resetAuthState(): void {
   authTicket.value = ''
   authDone.value = false
   authError.value = ''
+  form.authCode = ''
 }
+
+watch(() => form.type, resetAuthState, { flush: 'sync' })
 
 function stopAuthPolling(): void {
   authPollGeneration += 1
@@ -517,17 +523,16 @@ function closeSubmit(): void {
 /** 发起授权：OAuth 平台拿授权链接，反代平台拿设备登录链接。 */
 async function startAuth(): Promise<void> {
   const task = activeTask.value
-  if (!task) return
+  if (!task || !submitOpen.value || authBusy.value || submitting.value) return
+  resetAuthState()
+  const generation = authPollGeneration
   authBusy.value = true
-  authError.value = ''
-  authDone.value = false
-  authURL.value = ''
-  authSessionId.value = ''
   try {
     const result = await startSubmissionAuth({
       task_id: task.id,
       account_type: form.type
     })
+    if (generation !== authPollGeneration) return
     authURL.value = result.auth_url
     authSessionId.value = result.session_id
     authState.value = result.state || ''
@@ -535,15 +540,15 @@ async function startAuth(): Promise<void> {
       scheduleAuthPoll(result.session_id)
     }
   } catch (error) {
+    if (generation !== authPollGeneration) return
     authError.value = extractApiErrorMessage(error, t('accountTasks.authStartFailed'))
   } finally {
-    authBusy.value = false
+    if (generation === authPollGeneration) authBusy.value = false
   }
 }
 
 /** 反代平台：轮询直到用户在浏览器完成登录。 */
 function scheduleAuthPoll(sessionId: string): void {
-  stopAuthPolling()
   const generation = authPollGeneration
   const tick = async () => {
     if (generation !== authPollGeneration) return
@@ -554,9 +559,12 @@ function scheduleAuthPoll(sessionId: string): void {
         authPollTimer = setTimeout(tick, 3000)
         return
       }
+      if (!result.login_ticket) {
+        authError.value = t('accountTasks.authPollFailed')
+        return
+      }
       authDone.value = true
-      // 登录票据是提交时换取凭证的唯一凭据，必须保留下来。
-      authTicket.value = result.login_ticket || ''
+      authTicket.value = result.login_ticket
       if (result.nickname) {
         form.name = form.name || result.nickname
       }
@@ -588,7 +596,8 @@ function buildServiceAccountCredentials(): Record<string, unknown> | null {
   }
   const projectId = typeof parsed.project_id === 'string' ? parsed.project_id.trim() : ''
   const clientEmail = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : ''
-  if (!projectId || !clientEmail) {
+  const privateKey = typeof parsed.private_key === 'string' ? parsed.private_key.trim() : ''
+  if (!projectId || !clientEmail || !privateKey) {
     submitError.value = t('accountTasks.serviceAccountJsonInvalid')
     return null
   }
@@ -633,14 +642,14 @@ function buildBedrockCredentials(): Record<string, unknown> | null {
 
 async function doSubmit(): Promise<void> {
   const task = activeTask.value
-  if (!task) return
+  if (!task || !submitOpen.value || submitting.value || authBusy.value) return
 
   const mode = submitMode.value
 
   // 授权类账号不走凭证表单，直接提交授权结果。
   if (mode === 'oauth' || mode === 'reverse') {
     // 反代平台靠轮询确认登录完成；OAuth 平台以用户粘贴的 code 为准。
-    if (mode === 'reverse' && !authDone.value) {
+    if (!authSessionId.value || (mode === 'reverse' && !authTicket.value)) {
       submitError.value = t('accountTasks.authNotCompleted')
       return
     }

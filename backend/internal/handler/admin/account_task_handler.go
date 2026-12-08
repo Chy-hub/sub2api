@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -329,7 +331,10 @@ func (h *AccountTaskHandler) Approve(c *gin.Context) {
 		return
 	}
 	var req ApproveRequest
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	grantReward := true
 	if req.GrantReward != nil {
 		grantReward = *req.GrantReward
@@ -366,7 +371,10 @@ func (h *AccountTaskHandler) Reject(c *gin.Context) {
 		return
 	}
 	var req RejectRequest
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	sub, err := h.svc.Reject(c.Request.Context(), subID, subject.UserID, req.Note)
 	if err != nil {
 		response.ErrorFrom(c, err)

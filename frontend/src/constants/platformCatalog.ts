@@ -126,7 +126,7 @@ export type AccountTypeId =
 /**
  * 平台允许的账号类型。与后端 AllowedAccountTypesForPlatform 保持一致：
  * - 反代平台（Qoder / WorkBuddy）只接受 reverse
- * - TypeSafe 只接受 apikey
+ * - TypeSafe / Ollama Cloud 只接受 apikey
  * - oauth 只在真正实现了授权流程的平台开放
  * - setup-token / bedrock 只在 Anthropic 成立
  * - service_account 只在 Gemini / Anthropic 成立
@@ -138,7 +138,7 @@ export function accountTypesForPlatform(platform: string | null | undefined): Ac
   if (spec.reverse_provider) {
     return ['reverse']
   }
-  if (spec.id === 'typesafe') {
+  if (spec.id === 'typesafe' || spec.id === 'ollama_cloud') {
     return ['apikey']
   }
 

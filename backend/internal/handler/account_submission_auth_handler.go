@@ -7,12 +7,16 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/redissession"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 )
 
 // AccountSubmissionOAuthHandler 提供用户侧的「授权式」账号提交。
@@ -30,6 +34,18 @@ type AccountSubmissionOAuthHandler struct {
 	grok         *service.GrokOAuthService
 	anthropic    *service.OAuthService
 	reverse      *service.ReverseGateway
+	sessions     *redissession.Store
+}
+
+var errSubmissionAuthSession = infraerrors.BadRequest("ACCOUNT_SUBMISSION_AUTH_SESSION_INVALID", "authorization session expired or does not match this submission")
+
+type submissionAuthBinding struct {
+	UserID      int64
+	TaskID      int64
+	TaskUpdated time.Time
+	Platform    string
+	AccountType string
+	OAuthType   string
 }
 
 // NewAccountSubmissionOAuthHandler 构造用户侧授权提交 handler。
@@ -41,6 +57,7 @@ func NewAccountSubmissionOAuthHandler(
 	grok *service.GrokOAuthService,
 	anthropic *service.OAuthService,
 	reverse *service.ReverseGateway,
+	redisClient *redis.Client,
 ) *AccountSubmissionOAuthHandler {
 	return &AccountSubmissionOAuthHandler{
 		contribution: contribution,
@@ -50,6 +67,7 @@ func NewAccountSubmissionOAuthHandler(
 		grok:         grok,
 		anthropic:    anthropic,
 		reverse:      reverse,
+		sessions:     redissession.New(redisClient, "oauth:session:account-submission", 30*time.Minute),
 	}
 }
 
@@ -75,20 +93,22 @@ func (h *AccountSubmissionOAuthHandler) StartAuth(c *gin.Context) {
 		return
 	}
 
-	task, err := h.contribution.GetTask(c.Request.Context(), req.TaskID)
+	task, err := h.contribution.GetTaskForSubmission(c.Request.Context(), req.TaskID, subject.UserID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	if !task.Enabled {
-		response.ErrorFrom(c, service.ErrAccountTaskDisabled)
-		return
-	}
-	// 用户选择的账号类型必须属于任务允许的集合，提前拦掉避免白跑一次授权。
-	if accountType := strings.TrimSpace(req.AccountType); accountType != "" &&
-		!slices.Contains(task.AccountTypes, accountType) {
+	accountType := submissionAuthAccountType(task, req.AccountType)
+	if accountType == "" {
 		response.ErrorFrom(c, service.ErrAccountTaskType)
 		return
+	}
+	binding := submissionAuthBinding{
+		UserID: subject.UserID, TaskID: task.ID, TaskUpdated: task.UpdatedAt,
+		Platform: task.Platform, AccountType: accountType,
+	}
+	if task.Platform == service.PlatformGemini {
+		binding.OAuthType = normalizedGeminiOAuthType(req.OAuthType)
 	}
 
 	// 授权链接必须使用上游 OAuth 客户端注册的回调地址。OpenAI / Grok 的公共
@@ -103,44 +123,76 @@ func (h *AccountSubmissionOAuthHandler) StartAuth(c *gin.Context) {
 			return
 		}
 		// OpenAI 的 ExchangeCode 要求客户端回传 state；它就在授权链接里。
-		response.Success(c, gin.H{
+		h.respondAuthStart(c, result.SessionID, binding, gin.H{
 			"mode": "oauth", "session_id": result.SessionID, "auth_url": result.AuthURL,
 			"state": oauthStateFromURL(result.AuthURL),
 		})
 	case service.PlatformGemini:
-		result, err := h.gemini.GenerateAuthURL(ctx, nil, "", "", normalizedGeminiOAuthType(req.OAuthType), "")
+		result, err := h.gemini.GenerateAuthURL(ctx, nil, "", "", binding.OAuthType, "")
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return
 		}
-		response.Success(c, gin.H{"mode": "oauth", "session_id": result.SessionID, "auth_url": result.AuthURL, "state": result.State})
+		h.respondAuthStart(c, result.SessionID, binding, gin.H{"mode": "oauth", "session_id": result.SessionID, "auth_url": result.AuthURL, "state": result.State})
 	case service.PlatformAntigravity:
 		result, err := h.antigravity.GenerateAuthURL(ctx, nil)
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return
 		}
-		response.Success(c, gin.H{"mode": "oauth", "session_id": result.SessionID, "auth_url": result.AuthURL, "state": result.State})
+		h.respondAuthStart(c, result.SessionID, binding, gin.H{"mode": "oauth", "session_id": result.SessionID, "auth_url": result.AuthURL, "state": result.State})
 	case service.PlatformGrok:
 		result, err := h.grok.GenerateAuthURL(ctx, nil, "")
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return
 		}
-		response.Success(c, gin.H{"mode": "oauth", "session_id": result.SessionID, "auth_url": result.AuthURL, "state": result.State})
+		h.respondAuthStart(c, result.SessionID, binding, gin.H{"mode": "oauth", "session_id": result.SessionID, "auth_url": result.AuthURL, "state": result.State})
 	case service.PlatformAnthropic:
-		h.startAnthropicAuth(c, strings.TrimSpace(req.AccountType))
+		h.startAnthropicAuth(c, binding)
 	default:
 		if service.IsReversePlatform(task.Platform) {
-			h.startReverseAuth(c, task, subject.UserID)
+			h.startReverseAuth(c, binding)
 			return
 		}
 		response.BadRequest(c, "this task does not support authorization; submit credentials directly")
 	}
 }
 
+func submissionAuthAccountType(task *service.AccountTask, requested string) string {
+	requested = strings.TrimSpace(requested)
+	platformTypes := service.AllowedAccountTypesForPlatform(task.Platform)
+	for _, candidate := range []string{service.AccountTypeOAuth, service.AccountTypeSetupToken, service.AccountTypeReverse} {
+		if (requested == "" || requested == candidate) &&
+			slices.Contains(task.AccountTypes, candidate) && slices.Contains(platformTypes, candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func (h *AccountSubmissionOAuthHandler) respondAuthStart(c *gin.Context, sessionID string, binding submissionAuthBinding, payload gin.H) {
+	if err := h.sessions.Set(c.Request.Context(), "start:"+sessionID, binding); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, payload)
+}
+
+func (h *AccountSubmissionOAuthHandler) authBinding(ctx context.Context, key string, userID int64) (submissionAuthBinding, error) {
+	var binding submissionAuthBinding
+	found, err := h.sessions.Get(ctx, key, &binding)
+	if err != nil {
+		return binding, err
+	}
+	if !found || binding.UserID != userID {
+		return submissionAuthBinding{}, errSubmissionAuthSession
+	}
+	return binding, nil
+}
+
 // startAnthropicAuth 发起 Claude OAuth 或推理专用 setup-token 授权。
-func (h *AccountSubmissionOAuthHandler) startAnthropicAuth(c *gin.Context, accountType string) {
+func (h *AccountSubmissionOAuthHandler) startAnthropicAuth(c *gin.Context, binding submissionAuthBinding) {
 	if h.anthropic == nil {
 		response.BadRequest(c, "anthropic oauth is not configured")
 		return
@@ -149,7 +201,7 @@ func (h *AccountSubmissionOAuthHandler) startAnthropicAuth(c *gin.Context, accou
 		result *service.GenerateAuthURLResult
 		err    error
 	)
-	if accountType == service.AccountTypeSetupToken {
+	if binding.AccountType == service.AccountTypeSetupToken {
 		result, err = h.anthropic.GenerateSetupTokenURL(c.Request.Context(), nil)
 	} else {
 		result, err = h.anthropic.GenerateAuthURL(c.Request.Context(), nil)
@@ -159,7 +211,7 @@ func (h *AccountSubmissionOAuthHandler) startAnthropicAuth(c *gin.Context, accou
 		return
 	}
 	// Anthropic 的 ExchangeCode 从服务端 session 读取 state，不需要客户端回传。
-	response.Success(c, gin.H{"mode": "oauth", "session_id": result.SessionID, "auth_url": result.AuthURL})
+	h.respondAuthStart(c, result.SessionID, binding, gin.H{"mode": "oauth", "session_id": result.SessionID, "auth_url": result.AuthURL})
 }
 
 // oauthStateFromURL 从授权链接里取出 state；取不到时返回空串。
@@ -172,17 +224,17 @@ func oauthStateFromURL(raw string) string {
 }
 
 // startReverseAuth 反代平台复用设备授权登录，会话归属于当前用户。
-func (h *AccountSubmissionOAuthHandler) startReverseAuth(c *gin.Context, task *service.AccountTask, userID int64) {
+func (h *AccountSubmissionOAuthHandler) startReverseAuth(c *gin.Context, binding submissionAuthBinding) {
 	if h.reverse == nil {
 		response.ErrorFrom(c, service.ErrReverseGatewayUnavailable)
 		return
 	}
-	start, err := h.reverse.StartLogin(c.Request.Context(), task.Platform, 0, userID, nil)
+	start, err := h.reverse.StartLogin(c.Request.Context(), binding.Platform, 0, binding.UserID, nil)
 	if err != nil {
-		response.Error(c, http.StatusBadGateway, "Failed to start reverse login: "+err.Error())
+		response.Error(c, http.StatusBadGateway, "Failed to start reverse login")
 		return
 	}
-	response.Success(c, gin.H{
+	h.respondAuthStart(c, start.SessionID, binding, gin.H{
 		"mode":       "reverse",
 		"session_id": start.SessionID,
 		"auth_url":   start.LoginURL,
@@ -203,7 +255,7 @@ type ReversePollResult struct {
 }
 
 // PollAuth 轮询授权状态；反代平台完成后返回可继续提交的会话 ID。
-// GET /api/v1/user/account-submissions/auth/poll?task_id=&session_id=
+// GET /api/v1/user/account-submissions/auth/poll?session_id=
 func (h *AccountSubmissionOAuthHandler) PollAuth(c *gin.Context) {
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok || subject.UserID <= 0 {
@@ -219,13 +271,31 @@ func (h *AccountSubmissionOAuthHandler) PollAuth(c *gin.Context) {
 		response.ErrorFrom(c, service.ErrReverseGatewayUnavailable)
 		return
 	}
-	result, err := h.reverse.PollLogin(c.Request.Context(), sessionID, subject.UserID)
+	ctx := c.Request.Context()
+	binding, err := h.authBinding(ctx, "start:"+sessionID, subject.UserID)
 	if err != nil {
-		response.BadRequest(c, err.Error())
+		response.ErrorFrom(c, err)
+		return
+	}
+	if binding.AccountType != service.AccountTypeReverse {
+		response.ErrorFrom(c, errSubmissionAuthSession)
+		return
+	}
+	result, err := h.reverse.PollLogin(ctx, sessionID, subject.UserID)
+	if err != nil {
+		response.BadRequest(c, "Unable to complete reverse login. Start authorization again if the session has expired.")
 		return
 	}
 	if result.Pending {
 		response.Success(c, ReversePollResult{Pending: true})
+		return
+	}
+	if result.LoginTicket == "" {
+		response.ErrorFrom(c, errSubmissionAuthSession)
+		return
+	}
+	if err := h.sessions.Set(ctx, "ticket:"+result.LoginTicket, binding); err != nil {
+		response.ErrorFrom(c, err)
 		return
 	}
 	response.Success(c, ReversePollResult{
@@ -264,13 +334,36 @@ func (h *AccountSubmissionOAuthHandler) CompleteAuth(c *gin.Context) {
 		return
 	}
 
-	task, err := h.contribution.GetTask(c.Request.Context(), req.TaskID)
+	ctx := c.Request.Context()
+	task, err := h.contribution.GetTaskForSubmission(ctx, req.TaskID, subject.UserID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	platform, accountType, credentials, extra, finish, err := h.exchangeCredentials(c.Request.Context(), task, &req, subject.UserID)
+	key := "start:" + strings.TrimSpace(req.SessionID)
+	if service.IsReversePlatform(task.Platform) {
+		key = "ticket:" + strings.TrimSpace(req.Ticket)
+	}
+	binding, err := h.authBinding(ctx, key, subject.UserID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	requestedType := strings.TrimSpace(req.AccountType)
+	if binding.TaskID != task.ID || binding.Platform != task.Platform ||
+		submissionAuthAccountType(task, binding.AccountType) == "" ||
+		(requestedType != "" && requestedType != binding.AccountType) {
+		response.ErrorFrom(c, errSubmissionAuthSession)
+		return
+	}
+	if !binding.TaskUpdated.Equal(task.UpdatedAt) {
+		response.ErrorFrom(c, service.ErrAccountTaskChanged)
+		return
+	}
+	req.AccountType = binding.AccountType
+	req.OAuthType = binding.OAuthType
+	platform, accountType, credentials, extra, finish, err := h.exchangeCredentials(ctx, task, &req, subject.UserID)
 	if err != nil {
 		if finish != nil {
 			finish(false)
@@ -279,14 +372,15 @@ func (h *AccountSubmissionOAuthHandler) CompleteAuth(c *gin.Context) {
 		return
 	}
 
-	sub, err := h.contribution.SubmitAuthorized(c.Request.Context(), &service.AuthorizedSubmissionInput{
-		TaskID:      task.ID,
-		UserID:      subject.UserID,
-		Name:        req.Name,
-		Platform:    platform,
-		Type:        accountType,
-		Credentials: credentials,
-		Extra:       extra,
+	sub, err := h.contribution.SubmitAuthorized(ctx, &service.AuthorizedSubmissionInput{
+		TaskID:        task.ID,
+		TaskUpdatedAt: binding.TaskUpdated,
+		UserID:        subject.UserID,
+		Name:          req.Name,
+		Platform:      platform,
+		Type:          accountType,
+		Credentials:   credentials,
+		Extra:         extra,
 	})
 	// 登录票据只在账号真正建立后才算用掉；失败时放回去，用户不必重新登录。
 	if finish != nil {
@@ -296,7 +390,8 @@ func (h *AccountSubmissionOAuthHandler) CompleteAuth(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, sub)
+	_ = h.sessions.Delete(ctx, key)
+	response.Success(c, toAccountSubmissionDTO(sub))
 }
 
 // exchangeCredentials 按任务平台把授权结果换成账号凭证与账号元数据。

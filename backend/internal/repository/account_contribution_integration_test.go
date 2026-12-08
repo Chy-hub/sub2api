@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -33,7 +34,10 @@ func TestAccountContributionTransactions(t *testing.T) {
 	subscriptions := NewUserSubscriptionRepository(client)
 	subscriptionService := service.NewSubscriptionService(groups, subscriptions, nil, client, nil)
 	cfg := &config.Config{}
-	admin := service.NewAdminService(cfg, nil, groups, accounts, nil, nil, nil, nil, nil, nil, nil, nil, nil, client, nil, nil, subscriptions, nil, nil, nil, nil, nil, nil, nil)
+	admin := service.NewAdminService(
+		cfg, nil, groups, accounts, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		client, nil, nil, subscriptions, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
 	repo := NewAccountContributionRepository(client, db)
 	contribution := service.NewAccountContributionService(repo, groups, accounts, admin, subscriptionService, nil, cfg)
 
@@ -148,6 +152,18 @@ func TestAccountContributionTransactions(t *testing.T) {
 	quota := 2
 	_, err = contribution.UpdateTask(ctx, task.ID, &service.AccountTaskUpdateInput{MaxPerUser: &quota})
 	require.NoError(t, err)
+	sameKey := &service.AccountSubmissionCreateInput{
+		TaskID: task.ID, UserID: user.ID, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": account.Credentials["api_key"], "base_url": "https://api.example.com"},
+	}
+	_, err = contribution.Submit(ctx, sameKey)
+	require.ErrorIs(t, err, service.ErrAccountSubmissionExists)
+	// Legacy records have a digest of the whole credential object.
+	_, err = db.ExecContext(ctx, "UPDATE account_submissions SET credential_fingerprint=$1 WHERE id=$2", strings.Repeat("f", 64), approved.ID)
+	require.NoError(t, err)
+	_, err = contribution.Submit(ctx, sameKey)
+	require.ErrorIs(t, err, service.ErrAccountSubmissionExists)
+
 	second, err := contribution.Submit(ctx, &service.AccountSubmissionCreateInput{
 		TaskID: task.ID, UserID: user.ID, Name: name + "-review-race",
 		Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
@@ -181,4 +197,20 @@ func TestAccountContributionTransactions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, reviewed.Status == service.AccountSubmissionRejected, deleted)
 	require.Equal(t, reviewed.Status == service.AccountSubmissionRejected, cleared)
+
+	quota = 3
+	_, err = contribution.UpdateTask(ctx, task.ID, &service.AccountTaskUpdateInput{MaxPerUser: &quota})
+	require.NoError(t, err)
+	removed, err := contribution.Submit(ctx, &service.AccountSubmissionCreateInput{
+		TaskID: task.ID, UserID: user.ID, Name: name + "-deleted-before-review",
+		Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "fixture-deleted-account"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, admin.DeleteAccount(ctx, removed.AccountID))
+	rejected, err := contribution.Reject(ctx, removed.ID, user.ID, "account was removed")
+	require.NoError(t, err)
+	require.Equal(t, service.AccountSubmissionRejected, rejected.Status)
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT credentials='{}'::jsonb FROM accounts WHERE id=$1", removed.AccountID).Scan(&cleared))
+	require.True(t, cleared)
 }

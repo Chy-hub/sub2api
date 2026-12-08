@@ -44,7 +44,7 @@ export default {
     fieldRateMultiplierPlaceholder: 'Leave empty for no override',
     fieldRateMultiplierHint: 'Billing multiplier applied to contributed accounts on approval. Leave empty to use the group default.',
     fieldVerifyModels: 'Verify credentials on submit (fetch upstream model list)',
-    fieldVerifyModelsHint: 'Verification makes a real upstream request. Disable it if the upstream does not support /v1/models.',
+    fieldVerifyModelsHint: 'Verification requests the upstream model list. Accounts without model listing are marked unsupported for manual review.',
     fieldRejectOnVerifyFail: 'Reject submission when verification fails',
     fieldEnabled: 'Task enabled',
 
@@ -70,7 +70,8 @@ export default {
     rejectSuccess: 'Rejected, credentials cleared',
     reviewFailed: 'Review failed',
 
-    testAccount: 'Open account',
+    testAccount: 'Test account',
+    loadTestAccountFailed: 'Failed to load the submitted account',
 
     loadFailed: 'Failed to load tasks',
     loadSubmissionsFailed: 'Failed to load pending submissions'

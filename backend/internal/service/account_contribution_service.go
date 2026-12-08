@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"sort"
@@ -123,6 +124,8 @@ type AccountContributionRepository interface {
 	ListPendingSubmissions(ctx context.Context, taskID int64) ([]*AccountSubmission, error)
 	CountUserSubmissions(ctx context.Context, taskID, userID int64) (int, error)
 	FindActiveByFingerprint(ctx context.Context, fingerprint string) (*AccountSubmission, error)
+	HasActiveAPIKey(ctx context.Context, platform, keyDigest string) (bool, error)
+	ClearDeletedAccountCredentials(ctx context.Context, accountID int64) error
 	HasUserReward(ctx context.Context, taskID, userID int64) (bool, error)
 	UnapprovedAccountIDs(ctx context.Context, accountIDs []int64) (map[int64]struct{}, error)
 }
@@ -228,7 +231,7 @@ func AllowedAccountTypesForPlatform(platform string) []string {
 	if IsReversePlatform(trimmed) {
 		return []string{AccountTypeReverse}
 	}
-	if trimmed == PlatformTypeSafe {
+	if trimmed == PlatformTypeSafe || trimmed == PlatformOllamaCloud {
 		return []string{AccountTypeAPIKey}
 	}
 	// 密钥类账号所有平台都成立。
@@ -293,8 +296,11 @@ func validateAccountTaskInput(in *AccountTaskCreateInput) error {
 	if in.RewardGroupID <= 0 {
 		return infraerrors.BadRequest("ACCOUNT_TASK_REWARD_GROUP_REQUIRED", "reward group is required")
 	}
-	if in.RewardDays <= 0 {
-		return infraerrors.BadRequest("ACCOUNT_TASK_REWARD_DAYS_INVALID", "reward days must be positive")
+	if err := validateContributionRewardDays(in.RewardDays); err != nil {
+		return err
+	}
+	if err := validateContributionRateMultiplier(in.RateMultiplier); err != nil {
+		return err
 	}
 	if in.MaxPerUser <= 0 {
 		in.MaxPerUser = 1
@@ -310,6 +316,21 @@ func validateAccountTaskInput(in *AccountTaskCreateInput) error {
 	}
 	if err := validateExpectedBaseURLConfig(in.ExpectedBaseURL, in.AccountTypes); err != nil {
 		return err
+	}
+	return nil
+}
+
+func validateContributionRewardDays(days int) error {
+	if days < 1 || days > MaxValidityDays {
+		return infraerrors.BadRequest("ACCOUNT_TASK_REWARD_DAYS_INVALID",
+			fmt.Sprintf("reward days must be between 1 and %d", MaxValidityDays))
+	}
+	return nil
+}
+
+func validateContributionRateMultiplier(value *float64) error {
+	if value != nil && (*value < 0 || math.IsNaN(*value) || math.IsInf(*value, 0) || *value > 999999.9999) {
+		return infraerrors.BadRequest("ACCOUNT_TASK_RATE_MULTIPLIER_INVALID", "rate multiplier must be between 0 and 999999.9999")
 	}
 	return nil
 }
@@ -456,8 +477,8 @@ func (s *AccountContributionService) UpdateTask(ctx context.Context, id int64, i
 		task.RewardGroupID = *in.RewardGroupID
 	}
 	if in.RewardDays != nil {
-		if *in.RewardDays <= 0 {
-			return nil, infraerrors.BadRequest("ACCOUNT_TASK_REWARD_DAYS_INVALID", "reward days must be positive")
+		if err := validateContributionRewardDays(*in.RewardDays); err != nil {
+			return nil, err
 		}
 		task.RewardDays = *in.RewardDays
 	}
@@ -495,8 +516,8 @@ func (s *AccountContributionService) UpdateTask(ctx context.Context, id int64, i
 	if in.ClearRateMultiplier {
 		task.RateMultiplier = nil
 	} else if in.RateMultiplier != nil {
-		if *in.RateMultiplier < 0 {
-			return nil, infraerrors.BadRequest("ACCOUNT_TASK_RATE_MULTIPLIER_INVALID", "rate multiplier must be >= 0")
+		if err := validateContributionRateMultiplier(in.RateMultiplier); err != nil {
+			return nil, err
 		}
 		task.RateMultiplier = in.RateMultiplier
 	}
@@ -541,6 +562,32 @@ func (s *AccountContributionService) GetTask(ctx context.Context, id int64) (*Ac
 	return task, nil
 }
 
+// GetTaskForSubmission checks eligibility before starting or completing authorization.
+func (s *AccountContributionService) GetTaskForSubmission(ctx context.Context, id, userID int64) (*AccountTask, error) {
+	task, err := s.GetTask(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !task.Enabled {
+		return nil, ErrAccountTaskDisabled
+	}
+	if err := s.checkSubmissionLimit(ctx, task, userID); err != nil {
+		return nil, err
+	}
+	return task, nil
+}
+
+func (s *AccountContributionService) checkSubmissionLimit(ctx context.Context, task *AccountTask, userID int64) error {
+	count, err := s.repo.CountUserSubmissions(ctx, task.ID, userID)
+	if err != nil {
+		return err
+	}
+	if count >= task.MaxPerUser {
+		return ErrAccountTaskQuotaExceeded
+	}
+	return nil
+}
+
 // DeleteTask 软删除任务。
 func (s *AccountContributionService) DeleteTask(ctx context.Context, id int64) error {
 	if _, err := s.GetTask(ctx, id); err != nil {
@@ -575,44 +622,35 @@ func (s *AccountContributionService) Submit(ctx context.Context, in *AccountSubm
 		return nil, ErrAccountTaskType
 	}
 	// 凭证完整性是硬约束，不受任务校验开关影响：没有密钥的提交没有任何意义。
-	if err := validateSubmissionCredentials(in.Type, in.Credentials); err != nil {
+	if err := validateSubmissionCredentials(task.Platform, in.Type, in.Credentials); err != nil {
 		return nil, infraerrors.BadRequest("ACCOUNT_SUBMISSION_CREDENTIALS_INVALID", err.Error())
 	}
 	// 任务锁定了上游时，用户不需要（也不应该）自己填 base_url：
 	// 由服务端补全，用户只提供凭证本身。这既省掉一个必然填错的输入，
 	// 也保证地址一定落在任务限定的主机上。
 	// 只有 apikey / upstream 会读取 base_url，其余类型跳过地址约束。
+	credentials := in.Credentials
 	if accountTypeUsesBaseURL(in.Type) {
-		in.Credentials = s.applyExpectedBaseURL(task, in.Credentials)
-		if err := s.checkExpectedBaseURL(task, in.Credentials); err != nil {
+		credentials = s.applyExpectedBaseURL(task, credentials)
+		if err := s.checkExpectedBaseURL(task, credentials); err != nil {
 			return nil, err
 		}
 	}
 
-	count, err := s.repo.CountUserSubmissions(ctx, task.ID, in.UserID)
-	if err != nil {
+	if err := s.checkSubmissionLimit(ctx, task, in.UserID); err != nil {
 		return nil, err
 	}
-	if count >= task.MaxPerUser {
-		return nil, ErrAccountTaskQuotaExceeded
-	}
 
-	fingerprint := credentialFingerprint(in.Platform, in.Type, in.Credentials)
-	if fingerprint != "" {
-		existing, err := s.repo.FindActiveByFingerprint(ctx, fingerprint)
-		if err != nil {
-			return nil, err
-		}
-		if existing != nil {
-			return nil, ErrAccountSubmissionExists
-		}
+	fingerprint, err := s.checkDuplicateCredential(ctx, task.Platform, in.Type, credentials)
+	if err != nil {
+		return nil, err
 	}
 
 	createInput := &CreateAccountInput{
 		Name:                  buildSubmittedAccountName(task, in),
-		Platform:              in.Platform,
+		Platform:              task.Platform,
 		Type:                  in.Type,
-		Credentials:           in.Credentials,
+		Credentials:           credentials,
 		Extra:                 map[string]any{},
 		Concurrency:           task.Concurrency,
 		Priority:              task.Priority,
@@ -641,12 +679,13 @@ func (s *AccountContributionService) Submit(ctx context.Context, in *AccountSubm
 // AuthorizedSubmissionInput 是走完授权流程后的提交输入。
 // 凭证已经由 OAuth 兑换或设备授权拿到，不再需要用户填写。
 type AuthorizedSubmissionInput struct {
-	TaskID      int64
-	UserID      int64
-	Name        string
-	Platform    string
-	Type        string
-	Credentials map[string]any
+	TaskID        int64
+	TaskUpdatedAt time.Time
+	UserID        int64
+	Name          string
+	Platform      string
+	Type          string
+	Credentials   map[string]any
 	// Extra 是管理端创建账号时同样会写入的账号元数据（邮箱、计划、org 等）。
 	Extra map[string]any
 }
@@ -665,33 +704,29 @@ func (s *AccountContributionService) SubmitAuthorized(ctx context.Context, in *A
 	if !task.Enabled {
 		return nil, ErrAccountTaskDisabled
 	}
+	if !in.TaskUpdatedAt.IsZero() && !task.UpdatedAt.Equal(in.TaskUpdatedAt) {
+		return nil, ErrAccountTaskChanged
+	}
 	if strings.TrimSpace(in.Platform) != task.Platform {
 		return nil, ErrAccountTaskPlatform
 	}
 	if !slices.Contains(task.AccountTypes, in.Type) {
 		return nil, ErrAccountTaskType
 	}
-	if err := validateSubmissionCredentials(in.Type, in.Credentials); err != nil {
+	if err := validatePlatformAccountTypes(task.Platform, []string{in.Type}); err != nil {
+		return nil, ErrAccountTaskType
+	}
+	if err := validateSubmissionCredentials(task.Platform, in.Type, in.Credentials); err != nil {
 		return nil, infraerrors.BadRequest("ACCOUNT_SUBMISSION_CREDENTIALS_INVALID", err.Error())
 	}
 
-	count, err := s.repo.CountUserSubmissions(ctx, task.ID, in.UserID)
-	if err != nil {
+	if err := s.checkSubmissionLimit(ctx, task, in.UserID); err != nil {
 		return nil, err
 	}
-	if count >= task.MaxPerUser {
-		return nil, ErrAccountTaskQuotaExceeded
-	}
 
-	fingerprint := credentialFingerprint(in.Platform, in.Type, in.Credentials)
-	if fingerprint != "" {
-		existing, err := s.repo.FindActiveByFingerprint(ctx, fingerprint)
-		if err != nil {
-			return nil, err
-		}
-		if existing != nil {
-			return nil, ErrAccountSubmissionExists
-		}
+	fingerprint, err := s.checkDuplicateCredential(ctx, task.Platform, in.Type, in.Credentials)
+	if err != nil {
+		return nil, err
 	}
 
 	extra := in.Extra
@@ -700,7 +735,7 @@ func (s *AccountContributionService) SubmitAuthorized(ctx context.Context, in *A
 	}
 	createInput := &CreateAccountInput{
 		Name:                  buildSubmittedAccountNameFor(task, in.Name),
-		Platform:              in.Platform,
+		Platform:              task.Platform,
 		Type:                  in.Type,
 		Credentials:           in.Credentials,
 		Extra:                 extra,
@@ -729,6 +764,31 @@ func (s *AccountContributionService) SubmitAuthorized(ctx context.Context, in *A
 	})
 }
 
+func (s *AccountContributionService) checkDuplicateCredential(ctx context.Context, platform, accountType string, credentials map[string]any) (string, error) {
+	fingerprint := credentialFingerprint(platform, accountType, credentials)
+	for _, candidate := range normalizeStringList([]string{fingerprint, legacyCredentialFingerprint(platform, accountType, credentials)}) {
+		existing, err := s.repo.FindActiveByFingerprint(ctx, candidate)
+		if err != nil {
+			return "", err
+		}
+		if existing != nil {
+			return "", ErrAccountSubmissionExists
+		}
+	}
+	// Older submissions hashed the entire credential object. Match their stored
+	// API keys as well so the fingerprint change preserves deduplication.
+	if digest := contributionAPIKeyDigest(accountType, credentials); digest != "" {
+		exists, err := s.repo.HasActiveAPIKey(ctx, platform, digest)
+		if err != nil {
+			return "", err
+		}
+		if exists {
+			return "", ErrAccountSubmissionExists
+		}
+	}
+	return fingerprint, nil
+}
+
 func (s *AccountContributionService) createPendingSubmission(
 	ctx context.Context,
 	task *AccountTask,
@@ -746,12 +806,8 @@ func (s *AccountContributionService) createPendingSubmission(
 		if !current.UpdatedAt.Equal(task.UpdatedAt) {
 			return ErrAccountTaskChanged
 		}
-		count, err := s.repo.CountUserSubmissions(txCtx, sub.TaskID, sub.UserID)
-		if err != nil {
+		if err := s.checkSubmissionLimit(txCtx, current, sub.UserID); err != nil {
 			return err
-		}
-		if count >= current.MaxPerUser {
-			return ErrAccountTaskQuotaExceeded
 		}
 		account, err := s.adminService.CreateAccount(txCtx, createInput)
 		if err != nil {
@@ -825,8 +881,8 @@ func (s *AccountContributionService) checkExpectedBaseURL(task *AccountTask, cre
 	if task.ExpectedBaseURL == "" {
 		return nil
 	}
-	hosts := collectCredentialBaseURLHosts(credentials)
-	if len(hosts) == 0 {
+	hosts, err := collectCredentialBaseURLHosts(credentials)
+	if err != nil || len(hosts) == 0 {
 		// 任务限定了上游时必须能确认地址；缺失视为不匹配，避免绕过约束。
 		return ErrAccountTaskBaseURL
 	}
@@ -839,29 +895,50 @@ func (s *AccountContributionService) checkExpectedBaseURL(task *AccountTask, cre
 }
 
 // collectCredentialBaseURLHosts 汇总凭证中所有可能生效的上游主机。
-func collectCredentialBaseURLHosts(credentials map[string]any) []string {
+func collectCredentialBaseURLHosts(credentials map[string]any) ([]string, error) {
 	hosts := make([]string, 0, 4)
-	if raw, ok := credentials["base_url"].(string); ok {
-		if host := extractBaseURLHost(raw); host != "" {
-			hosts = append(hosts, host)
+	collect := func(value any) error {
+		raw, ok := value.(string)
+		if !ok {
+			return ErrAccountTaskBaseURL
+		}
+		if strings.TrimSpace(raw) == "" {
+			return nil
+		}
+		normalized, err := urlvalidator.ValidateURLFormat(raw, true)
+		if err != nil {
+			return ErrAccountTaskBaseURL
+		}
+		host := extractBaseURLHost(normalized)
+		if host == "" {
+			return ErrAccountTaskBaseURL
+		}
+		hosts = append(hosts, host)
+		return nil
+	}
+	if raw, exists := credentials["base_url"]; exists {
+		if err := collect(raw); err != nil {
+			return nil, err
 		}
 	}
-	// api_base_urls: {protocol: url}，adaptive 账号按协议取用。
-	if nested, ok := credentials["api_base_urls"].(map[string]any); ok {
-		keys := make([]string, 0, len(nested))
-		for key := range nested {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			if raw, ok := nested[key].(string); ok {
-				if host := extractBaseURLHost(raw); host != "" {
-					hosts = append(hosts, host)
-				}
+	switch nested := credentials["api_base_urls"].(type) {
+	case nil:
+	case map[string]any:
+		for _, raw := range nested {
+			if err := collect(raw); err != nil {
+				return nil, err
 			}
 		}
+	case map[string]string:
+		for _, raw := range nested {
+			if err := collect(raw); err != nil {
+				return nil, err
+			}
+		}
+	default:
+		return nil, ErrAccountTaskBaseURL
 	}
-	return hosts
+	return hosts, nil
 }
 
 // verifyCredential 用临时账号拉取一次上游模型列表，验证凭证可用。
@@ -878,7 +955,7 @@ func (s *AccountContributionService) verifyCredential(ctx context.Context, task 
 		Status:      StatusActive,
 	}
 	if s.testService == nil {
-		return AccountVerifyNotRun, "", 0
+		return AccountVerifyFailed, "Credential verification is unavailable", 0
 	}
 
 	// 用户提交的 base_url 由外部控制，探测时强制公共主机校验，
@@ -897,8 +974,13 @@ func (s *AccountContributionService) verifyCredential(ctx context.Context, task 
 		count, err = len(models), probeErr
 	}
 	if err != nil {
-		msg := err.Error()
-		if safe, ok := err.(interface{ SafeMessage() string }); ok {
+		var syncErr *UpstreamModelSyncError
+		if errors.As(err, &syncErr) && syncErr.Kind == UpstreamModelSyncErrorUnsupported {
+			return AccountVerifyUnsupported, syncErr.SafeMessage(), 0
+		}
+		msg := "Failed to verify upstream credentials"
+		var safe interface{ SafeMessage() string }
+		if errors.As(err, &safe) {
 			msg = safe.SafeMessage()
 		}
 		return AccountVerifyFailed, msg, 0
@@ -913,7 +995,7 @@ func (s *AccountContributionService) verifyCredential(ctx context.Context, task 
 // 不同账号类型的凭证结构完全不同：service_account 要私钥，bedrock 要 AWS
 // 密钥对或 API Key，反代要 access_token。只检查 api_key/access_token 会
 // 把前两类误判成无效凭证。
-func validateSubmissionCredentials(accountType string, credentials map[string]any) error {
+func validateSubmissionCredentials(platform, accountType string, credentials map[string]any) error {
 	value := func(key string) string {
 		raw, ok := credentials[key].(string)
 		if !ok {
@@ -922,23 +1004,38 @@ func validateSubmissionCredentials(accountType string, credentials map[string]an
 		return strings.TrimSpace(raw)
 	}
 	switch accountType {
-	case AccountTypeReverse:
+	case AccountTypeAPIKey, AccountTypeUpstream:
+		if value("api_key") == "" {
+			return errors.New("account requires api_key")
+		}
+	case AccountTypeOAuth, AccountTypeSetupToken, AccountTypeReverse:
 		if value("access_token") == "" {
-			return errors.New("reverse account requires access_token")
+			return errors.New("account requires access_token")
 		}
 	case AccountTypeServiceAccount:
-		if value("service_account_json") == "" && value("private_key") == "" && value("api_key") == "" {
-			return errors.New("service account requires service_account_json, private_key or api_key")
+		account := &Account{Platform: platform, Type: accountType, Credentials: credentials}
+		if account.IsVertexAPIKey() {
+			if value("api_key") == "" {
+				return errors.New("Vertex API key account requires api_key")
+			}
+		} else if _, err := parseVertexServiceAccountKey(account); err != nil {
+			return errors.New("service account requires JSON with project_id, client_email and private_key")
 		}
 	case AccountTypeBedrock:
-		hasSigV4 := value("aws_access_key_id") != "" && value("aws_secret_access_key") != ""
-		if value("api_key") == "" && !hasSigV4 {
-			return errors.New("bedrock account requires an api_key or AWS access key pair")
+		switch credentials["auth_mode"] {
+		case "apikey":
+			if value("api_key") == "" {
+				return errors.New("Bedrock API key account requires api_key")
+			}
+		case nil, "", "sigv4":
+			if value("aws_access_key_id") == "" || value("aws_secret_access_key") == "" {
+				return errors.New("Bedrock SigV4 account requires an AWS access key pair")
+			}
+		default:
+			return errors.New("invalid Bedrock authentication mode")
 		}
 	default:
-		if value("api_key") == "" && value("access_token") == "" {
-			return errors.New("no api_key or access_token in credentials")
-		}
+		return errors.New("unsupported account type")
 	}
 	return nil
 }
@@ -970,13 +1067,15 @@ func (s *AccountContributionService) Approve(ctx context.Context, in *ApproveInp
 		if err != nil {
 			return err
 		}
+		if account == nil {
+			return ErrAccountNotFound
+		}
 		groups := sub.ReviewConfig.TargetGroupIDs
-		accountUpdate := &UpdateAccountInput{Status: StatusActive, SkipMixedChannelCheck: true}
+		accountUpdate := &UpdateAccountInput{Status: StatusActive, GroupIDs: &groups, SkipMixedChannelCheck: true}
 		if len(groups) > 0 {
 			if err := s.validateTargetGroups(txCtx, account.Platform, groups); err != nil {
 				return err
 			}
-			accountUpdate.GroupIDs = &groups
 		}
 		if _, err := s.adminService.UpdateAccount(txCtx, sub.AccountID, accountUpdate); err != nil {
 			return err
@@ -1041,11 +1140,18 @@ func (s *AccountContributionService) Reject(ctx context.Context, submissionID, r
 		if !ok {
 			return errors.New("account repository cannot clear credentials")
 		}
-		if err := updater.UpdateCredentials(txCtx, sub.AccountID, map[string]any{}); err != nil {
+		err := updater.UpdateCredentials(txCtx, sub.AccountID, map[string]any{})
+		switch {
+		case errors.Is(err, ErrAccountNotFound):
+			if err := s.repo.ClearDeletedAccountCredentials(txCtx, sub.AccountID); err != nil {
+				return fmt.Errorf("clear rejected credentials from deleted account: %w", err)
+			}
+		case err != nil:
 			return fmt.Errorf("clear rejected credentials: %w", err)
-		}
-		if err := s.adminService.DeleteAccount(txCtx, sub.AccountID); err != nil {
-			return fmt.Errorf("delete rejected account: %w", err)
+		default:
+			if err := s.adminService.DeleteAccount(txCtx, sub.AccountID); err != nil {
+				return fmt.Errorf("delete rejected account: %w", err)
+			}
 		}
 		now := time.Now().UTC()
 		sub.Status = AccountSubmissionRejected
@@ -1121,9 +1227,25 @@ func (s *AccountContributionService) publishContributionAccountAfterCommit(ctx c
 
 // ---------- 工具函数 ----------
 
-// credentialFingerprint 计算凭证摘要，用于拒绝重复提交。
-// 只覆盖稳定字段，避免时间戳类字段导致同一凭证算出不同指纹。
 func credentialFingerprint(platform, accountType string, credentials map[string]any) string {
+	if digest := contributionAPIKeyDigest(accountType, credentials); digest != "" {
+		sum := sha256.Sum256([]byte(platform + "\x00contribution-api-key\x00" + digest))
+		return hex.EncodeToString(sum[:])
+	}
+	return legacyCredentialFingerprint(platform, accountType, credentials)
+}
+
+func contributionAPIKeyDigest(accountType string, credentials map[string]any) string {
+	key, _ := credentials["api_key"].(string)
+	key = strings.TrimSpace(key)
+	if !accountTypeUsesBaseURL(accountType) || key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+func legacyCredentialFingerprint(platform, accountType string, credentials map[string]any) string {
 	keys := make([]string, 0, len(credentials))
 	for key := range credentials {
 		keys = append(keys, key)

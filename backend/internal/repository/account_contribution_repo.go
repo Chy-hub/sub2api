@@ -387,6 +387,34 @@ func (r *accountContributionRepository) FindActiveByFingerprint(ctx context.Cont
 	return sub, nil
 }
 
+func (r *accountContributionRepository) HasActiveAPIKey(ctx context.Context, platform, keyDigest string) (bool, error) {
+	var exists bool
+	err := r.queryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1
+			FROM account_submissions AS submission
+			JOIN accounts AS account ON account.id = submission.account_id
+			WHERE submission.status <> 'rejected' AND account.platform = $1
+			  AND account.type IN ('apikey', 'upstream')
+			  AND encode(sha256(convert_to(
+				regexp_replace(account.credentials ->> 'api_key', '^[[:space:]]+|[[:space:]]+$', '', 'g'),
+				'UTF8'
+			  )), 'hex') = $2
+		)`, platform, keyDigest).Scan(&exists)
+	return exists, err
+}
+
+func (r *accountContributionRepository) ClearDeletedAccountCredentials(ctx context.Context, accountID int64) error {
+	query := `UPDATE accounts SET credentials = '{}'::jsonb, updated_at = NOW()
+		WHERE id = $1 AND deleted_at IS NOT NULL`
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		_, err := tx.Client().ExecContext(ctx, query, accountID)
+		return err
+	}
+	_, err := r.sql.ExecContext(ctx, query, accountID)
+	return err
+}
+
 func (r *accountContributionRepository) HasUserReward(ctx context.Context, taskID, userID int64) (bool, error) {
 	var exists bool
 	err := r.queryRow(ctx, `

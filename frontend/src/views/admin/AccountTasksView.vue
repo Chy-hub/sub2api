@@ -142,6 +142,7 @@
                   <button
                     v-if="sub.account_id"
                     class="ml-2 text-xs text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"
+                    :disabled="loadingTestAccountId !== null"
                     @click="testAccount(sub.account_id)"
                   >
                     {{ t('admin.accountTasks.testAccount') }}
@@ -224,13 +225,13 @@
           </div>
           <div>
             <label class="input-label">{{ t('admin.accountTasks.fieldRewardDays') }} *</label>
-            <input v-model.number="form.rewardDays" type="number" min="1" class="input" required />
+            <input v-model.number="form.rewardDays" type="number" min="1" max="36500" class="input" required />
           </div>
         </div>
 
         <div>
           <label class="input-label">{{ t('admin.accountTasks.fieldTargetGroups') }}</label>
-          <GroupSelector v-model="form.targetGroupIds" :groups="formGroups" :platform="form.platform as GroupPlatform" />
+          <GroupSelector v-model="form.targetGroupIds" :groups="groups" :platform="form.platform as GroupPlatform" />
           <p class="mt-1 text-xs text-amber-600 dark:text-amber-400">
             {{ t('admin.accountTasks.fieldTargetGroupsHint') }}
           </p>
@@ -332,6 +333,12 @@
         </div>
       </div>
     </BaseDialog>
+    <AccountTestModal
+      v-if="testingAccount"
+      :show="true"
+      :account="testingAccount"
+      @close="testingAccount = null"
+    />
   </AppLayout>
 </template>
 
@@ -339,11 +346,13 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import AccountTestModal from '@/components/account/AccountTestModal.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import Icon from '@/components/icons/Icon.vue'
 import adminGroupAPI from '@/api/admin/groups'
+import { getById as getAccount } from '@/api/admin/accounts'
 import {
   approveSubmission,
   createAccountTask,
@@ -362,7 +371,7 @@ import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/format'
 import { platformLabel } from '@/utils/platformColors'
-import type { AdminGroup, GroupPlatform } from '@/types'
+import type { Account, AdminGroup, GroupPlatform } from '@/types'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -372,6 +381,8 @@ const loadingSubmissions = ref(false)
 const tasks = ref<AdminAccountTask[]>([])
 const submissions = ref<AdminAccountSubmission[]>([])
 const groups = ref<AdminGroup[]>([])
+const testingAccount = ref<Account | null>(null)
+const loadingTestAccountId = ref<number | null>(null)
 
 const platformOptions = computed(() => CONCRETE_PLATFORM_OPTIONS)
 
@@ -389,12 +400,7 @@ function groupName(id: number): string {
 
 /** 奖励只能发订阅型分组，这里只列可选项，避免管理员选到标准分组。 */
 const subscriptionGroups = computed(() =>
-  groups.value.filter((group) => group.subscription_type === 'subscription')
-)
-
-/** 账号入组候选：与任务平台一致的活跃分组。 */
-const formGroups = computed(() =>
-  groups.value.filter((group) => group.platform === form.platform)
+  groups.value.filter((group) => group.subscription_type === 'subscription' && group.status === 'active')
 )
 
 function taskName(taskId: number): string {
@@ -671,8 +677,16 @@ async function submitReview(): Promise<void> {
   }
 }
 
-function testAccount(accountId: number): void {
-  window.open(`/admin/accounts?search=${accountId}`, '_blank')
+async function testAccount(accountId: number): Promise<void> {
+  if (loadingTestAccountId.value !== null) return
+  loadingTestAccountId.value = accountId
+  try {
+    testingAccount.value = await getAccount(accountId)
+  } catch (error) {
+    appStore.showError(extractApiErrorMessage(error, t('admin.accountTasks.loadTestAccountFailed')))
+  } finally {
+    loadingTestAccountId.value = null
+  }
 }
 
 // ---------- 数据加载 ----------

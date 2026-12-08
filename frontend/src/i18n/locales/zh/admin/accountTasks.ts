@@ -44,7 +44,7 @@ export default {
     fieldRateMultiplierPlaceholder: '留空表示不覆盖',
     fieldRateMultiplierHint: '审核通过后贡献账号的计费倍率；留空则使用分组默认倍率。',
     fieldVerifyModels: '提交时校验凭证（拉取上游模型列表）',
-    fieldVerifyModelsHint: '校验会真实请求上游，用于确认凭证可用。上游不支持 /v1/models 时可关闭。',
+    fieldVerifyModelsHint: '校验会请求上游模型列表。缺少模型列表能力的账号会标记为不支持校验，交由人工审核。',
     fieldRejectOnVerifyFail: '校验失败时拒绝提交',
     fieldEnabled: '启用任务',
 
@@ -70,7 +70,8 @@ export default {
     rejectSuccess: '已拒绝，凭证已清除',
     reviewFailed: '审核失败',
 
-    testAccount: '打开账号',
+    testAccount: '测试账号',
+    loadTestAccountFailed: '加载待审账号失败',
 
     loadFailed: '加载任务失败',
     loadSubmissionsFailed: '加载待审提交失败'

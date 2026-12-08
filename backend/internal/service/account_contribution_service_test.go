@@ -118,6 +118,14 @@ func (s *contributionRepoStub) UnapprovedAccountIDs(_ context.Context, _ []int64
 	return nil, nil
 }
 
+func (s *contributionRepoStub) HasActiveAPIKey(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
+func (s *contributionRepoStub) ClearDeletedAccountCredentials(context.Context, int64) error {
+	return nil
+}
+
 func (s *contributionRepoStub) UpdateSubmission(_ context.Context, sub *AccountSubmission) error {
 	cloned := *sub
 	s.submissions[sub.ID] = &cloned
@@ -302,22 +310,27 @@ func TestCheckExpectedBaseURLRejectsMismatchedProtocolBaseURLs(t *testing.T) {
 }
 
 func TestCollectCredentialBaseURLHosts(t *testing.T) {
-	require.Empty(t, collectCredentialBaseURLHosts(map[string]any{}))
+	empty, err := collectCredentialBaseURLHosts(map[string]any{})
+	require.NoError(t, err)
+	require.Empty(t, empty)
 
-	hosts := collectCredentialBaseURLHosts(map[string]any{
+	hosts, err := collectCredentialBaseURLHosts(map[string]any{
 		"base_url": "https://API.Example.com/v1",
 		"api_base_urls": map[string]any{
 			"anthropic": "https://b.example.com",
 			"chat":      "https://c.example.com",
 		},
 	})
-	require.Equal(t, []string{"api.example.com", "b.example.com", "c.example.com"}, hosts)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"api.example.com", "b.example.com", "c.example.com"}, hosts)
 
-	// 非字符串值忽略，不 panic。
-	require.Empty(t, collectCredentialBaseURLHosts(map[string]any{
-		"base_url":      123,
-		"api_base_urls": "not-a-map",
-	}))
+	_, err = collectCredentialBaseURLHosts(map[string]any{
+		"base_url": "https://api.example.com",
+		"api_base_urls": map[string]any{
+			"chat_completions": "bad-url",
+		},
+	})
+	require.ErrorIs(t, err, ErrAccountTaskBaseURL)
 }
 
 func TestNormalizeStringListDeduplicates(t *testing.T) {
@@ -460,6 +473,7 @@ func TestAllowedAccountTypesForPlatform(t *testing.T) {
 
 	// TypeSafe 只接受 apikey。
 	require.Equal(t, []string{AccountTypeAPIKey}, AllowedAccountTypesForPlatform(PlatformTypeSafe))
+	require.Equal(t, []string{AccountTypeAPIKey}, AllowedAccountTypesForPlatform(PlatformOllamaCloud))
 
 	// 普通平台不提供 reverse。
 	openai := AllowedAccountTypesForPlatform(PlatformOpenAI)

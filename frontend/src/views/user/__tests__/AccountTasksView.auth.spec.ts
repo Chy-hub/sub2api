@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import type { SubmissionAuthStartResult } from '@/api/accountTasks'
 
 import AccountTasksView from '../AccountTasksView.vue'
 
@@ -187,6 +188,26 @@ describe('AccountTasksView submission modes', () => {
         state: 'state-2'
       })
     )
+  })
+
+  it('discards an authorization link when the type changed while it was loading', async () => {
+    listAccountTasks.mockResolvedValue([baseTask({ account_types: ['oauth', 'apikey'] })])
+    let resolveAuth!: (value: SubmissionAuthStartResult) => void
+    startSubmissionAuth.mockReturnValueOnce(new Promise<SubmissionAuthStartResult>((resolve) => {
+      resolveAuth = resolve
+    }))
+
+    const wrapper = mountView()
+    await flushPromises()
+    await openSubmit(wrapper)
+    await wrapper.findAll('button').find((button) => button.text() === 'accountTasks.startAuth')!.trigger('click')
+    await wrapper.find('select').setValue('apikey')
+    await wrapper.find('select').setValue('oauth')
+
+    resolveAuth({ mode: 'oauth', session_id: 'old-session', auth_url: 'https://openai.example/authorize' })
+    await flushPromises()
+    expect(wrapper.find('a[href="https://openai.example/authorize"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('builds Vertex service account credentials from pasted JSON', async () => {
